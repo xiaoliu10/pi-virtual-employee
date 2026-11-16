@@ -4,6 +4,26 @@
 
 开源前的内部迭代细节不在此逐一罗列（完整历史见 git log）；以下从开源基线版本开始记录。
 
+## 0.2.235
+
+### English
+
+- **The widget launcher yields while the panel is open (#222).** Field report: with the panel enlarged or dragged (free windowing since v0.2.234), the panel's send row landed on the launcher's fixed anchor (right:24/bottom:24) and the two overlapped — the launcher button sat on top of the send button. The launcher now hides while the panel is open (it is redundant anyway — the panel's header button closes it) and comes back on close. Zero new CSS (reuses the global `.hidden`); the standalone page channel has no launcher and is unaffected. The panel can now be dragged anywhere without ever overlapping the launcher.
+- **One run, one progress line (#223).** Field logs (box Nova): a reconciliation run received notes at 13:11 (the run's own notifier), 13:19 (the global progress pump), 13:21 (the notifier again) — two independent reporting systems on the same 10-minute cadence with different phase anchors, so the overlap read as "two notes 2 minutes apart". The pump now YIELDS conversations whose run carries a dedicated notifier (worker runs, scheduled runs, work windows): the dedicated notifier's cadence starts at run start and stops with the run, so it is the correct single line; the pump keeps serving conversations without one (inline chat turns — its original mission). Every yield is logged per tick (`yielded=N [ids]`) so a regression can never silently reintroduce the double line. Config knob semantics are unchanged (worker tasks still follow `longTaskProgressMin`, per the 2026-11-13 ruling).
+
+Validation: all 149 test suites pass on the integrated code (three new suites: pump-yield behaviour with log-trace assertions, and notifier registry lifetime for worker runs and work windows), both TypeScript projects pass, and all 16 immutable regions remain unchanged.
+
+Boundaries: the pump's cadence and knobs are untouched — this only removes the duplicate line; the 13:26-style turn-closing reply (the model writing a summary-shaped message when a long turn ends while background work continues) is conversational delivery and intentionally out of scope here.
+
+### 中文
+
+- **面板展开期间浮钮让位（#222）。** 现场反馈：面板被拖大或拖动（v0.2.234 自由窗化）后，发送行恰好落到浮钮的固定锚点（right:24/bottom:24）上，两者重叠——浮钮压住了发送按钮。现在面板打开期间浮钮隐藏（它本就冗余——面板头部有关闭按钮），关闭后恢复。零新增 CSS（复用全局 `.hidden`）；独立页面通道没有浮钮，不受影响。面板从此可以拖到任何位置而不会再与浮钮重叠。
+- **同一 run 只有一条进度线（#223）。** 现场日志（盒子 Nova）：一个对账 run 在同群收到 13:11（run 专属通知器）、13:19（全局 progress pump）、13:21（通知器）三条进度——两套独立系统、同一份 10 分钟节奏、相位锚点不同，交错处读作「不到 10 分钟，2 分钟就发了」。现在 pump 对带专属通知器的 run 让位（worker run / 定时任务 run / 工作窗口）：专属通知器的节奏从 run 起点对齐、随 run 结束停止，是正确的唯一一条线；pump 保留给没有专属汇报者的会话（inline chat 长回合——它的原始使命）。每次让位都在 tick 日志留痕（`yielded=N [ids]`），回归若让双线复活可立即从日志定位。配置旋钮语义不变（worker 任务继续走 `longTaskProgressMin`，2026-11-13 裁定）。
+
+验证：集成后全部 149 个测试套件通过（三个新套件：pump 让位行为含日志留痕断言、worker run 与 work window 的通知器注册表生命周期），两个 TypeScript 项目通过，16 个不可变区域未变。
+
+边界：pump 的节奏与旋钮零改动——本次只去掉重复线；13:26 那类「长回合收尾时模型写总结体消息（后台工作仍在继续）」属于对话投递，刻意不在本版范围。
+
 ## 0.2.207
 
 ### English
