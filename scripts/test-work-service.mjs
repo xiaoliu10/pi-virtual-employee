@@ -1468,3 +1468,23 @@ test("a zero-action narration window pauses honestly instead of burning budget o
 	assert.equal(h.sends.length, 1, "the chain must not re-drive a turn that executed nothing");
 	assert.ok(!(h.store.get(item.id).progress ?? "").includes("已尝试继续执行"), "the notice must not pollute work_items.progress");
 });
+
+test("a live window registers its dedicated notifier; settled removes it (pump yield source)", async t => {
+	const registered = [];
+	const h = fixture(t, { options: {
+		progress: (item, session, convId) => {
+			registered.push(convId);
+			return { start() {}, stop() {}, drain: async () => {} };
+		},
+		send: async (session) => {
+			registered.push({ cid: session.cid, alive: h.service.hasActiveNotifier(session.cid) });
+			return { reply: "成果\n[[TASK_DONE]]" };
+		},
+	}});
+	const item = h.create("queued"); h.service.start(); await flush();
+	const cid = `work:${item.id}`;
+	assert.ok(registered.includes(cid), "the notifier is created for the window's conversation");
+	const during = registered.find((x) => typeof x === "object" && x.cid === cid && x.alive === true);
+	assert.ok(during, "the registry must hold the entry while the window runs");
+	assert.equal(h.service.hasActiveNotifier(cid), false, "settled window: the registry entry must be gone");
+});

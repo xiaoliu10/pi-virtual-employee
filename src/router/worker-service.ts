@@ -265,6 +265,15 @@ export class WorkerService<Session> {
 		this.clock = opts.clock ?? { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms) };
 	}
 
+	/** Whether THIS conversation's live run carries the dedicated progress
+	 * notifier. The IM progress pump YIELDS to it (pumpTick filters these out):
+	 * without the yield one run got two interleaved reporters on the same
+	 * cadence — field 2026-11-16, box Nova: notes at 13:11 (notifier), 13:19
+	 * (pump), 13:21 (notifier) read as "two notes 2 minutes apart". */
+	hasActiveNotifier(conversationId: string): boolean {
+		return this.activeNotifiers.has(conversationId);
+	}
+
 	start(intervalMs = 15_000): void {
 		if (this.running) return;
 		this.running = true;

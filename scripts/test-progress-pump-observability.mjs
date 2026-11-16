@@ -238,3 +238,28 @@ test("a missing progress pusher never consumes the reporting interval", async ()
 	await manager.pumpOne("dt:single:source", 10 * 60_000);
 	assert.equal(manager.pumpState.get("dt:single:source").lastSentAt, 123);
 });
+
+test("a conversation with a dedicated run notifier is YIELDED to that notifier (no double line)", () => {
+	// Field 2026-11-16, box Nova: one reconciliation run got notes at 13:11 (the
+	// run's own notifier), 13:19 (this pump), 13:21 (the notifier again) — read
+	// as "two notes 2 minutes apart". The pump must yield conversations whose
+	// run carries a dedicated notifier, and the yield must leave a trace.
+	mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+	try {
+		const manager = fakeManager(["dt:single:viewer", "worker:dedicated", "worker:plain"]);
+		manager.setDedicatedNotifierProbe((cid) => cid === "worker:dedicated");
+		const first = captureLogs(() => manager.pumpTick());
+		assert.ok(first.some((l) => l.includes("yielded=1 [worker:dedicated]")),
+			"the yield must be visible in the tick log (a gate must leave a trace)");
+		assert.equal(manager.pumpState.has("worker:dedicated"), false,
+			"a yielded conversation must not be armed by the pump");
+		assert.ok(manager.pumpState.has("worker:plain") && manager.pumpState.has("dt:single:viewer"),
+			"conversations without a dedicated notifier stay on the pump");
+		mock.timers.tick(10 * 60_000);
+		const logs = captureLogs(() => manager.pumpTick());
+		assert.deepEqual(manager.pumpOneCalls, ["dt:single:viewer", "worker:plain"],
+			"only non-dedicated conversations fire; the run's own notifier reports the yielded one");
+		assert.ok(logs.some((l) => l.includes("yielded=1 [worker:dedicated]")),
+			"the yield keeps logging every tick while the run lives");
+	} finally { mock.timers.reset(); }
+});
