@@ -790,6 +790,12 @@ export function renderWidgetLoader(look: LauncherLook = { icon: "text", iconUrl:
   function open() {
     state.open = true;
     panel.classList.remove("hidden");
+    // The launcher is pinned at right:24/bottom:24 — exactly where the panel's
+    // send row lands once the panel is enlarged or dragged (free windowing,
+    // v0.2.234), and the field report is the two overlapping. While the panel
+    // is open the launcher must yield: it is redundant anyway (the panel's own
+    // header button closes it), and it comes back on close.
+    launcher.classList.add("hidden");
     if (!state.cfg) {
       api("/api/widget/config").then(function (r) {
         renderCfg(r.ok ? r.data : { title: titleOverride || "AI 助理", suggestions: [], disclaimer: "" });
@@ -797,7 +803,11 @@ export function renderWidgetLoader(look: LauncherLook = { icon: "text", iconUrl:
     }
     q(".box").focus();
   }
-  function close() { state.open = false; panel.classList.add("hidden"); }
+  function close() {
+    state.open = false;
+    panel.classList.add("hidden");
+    launcher.classList.remove("hidden");
+  }
   launcher.addEventListener("click", function () { state.open ? close() : open(); });
   panel.querySelector(".head button").addEventListener("click", close);
   q(".send").addEventListener("click", function () { send(q(".box").value); q(".box").value = ""; });
