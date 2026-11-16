@@ -366,7 +366,28 @@ export class IMAdapterManager {
 	private pumpTick(): void {
 		try {
 			const general = this.config.all().general;
-			const busy = this.engine.busyConversations?.() ?? [];
+			const busyAll = this.engine.busyConversations?.() ?? [];
+			// DEDICATED-NOTIFIER YIELD (field 2026-11-16, box Nova): a worker run /
+			// scheduled run / work window carries its OWN progress notifier, whose
+			// cadence starts at run start and stops with the run. The pump keeping a
+			// parallel line produced interleaved duplicates on the same group chat —
+			// notes at 13:11 (run notifier), 13:19 (pump), 13:21 (run notifier) read
+			// as "two notes 2 minutes apart". The pump keeps serving only
+			// conversations WITHOUT a dedicated reporter (inline chat turns); the
+			// yield is counted in the tick log so the double line can never silently
+			// return (the v0.2.173 lesson: a gate must leave a trace).
+			const dedicated = this.dedicatedNotifierProbe
+				? busyAll.filter(({ conversationId }) => {
+					try {
+						return this.dedicatedNotifierProbe!(conversationId) === true;
+					} catch {
+						return false;
+					}
+				})
+				: [];
+			const busy = dedicated.length === 0
+				? busyAll
+				: busyAll.filter(({ conversationId }) => !dedicated.some((d) => d.conversationId === conversationId));
 			// Autonomous/scheduled/window sessions (sched:/work:) follow the TASK
 			// cadence; everything else — inline chats AND chat-dispatched workers —
 			// follows the CHAT cadence. Worker tasks are ALWAYS born from a chat
@@ -390,7 +411,8 @@ export class IMAdapterManager {
 			// Observability (field 2026-11-06: the chat pump has NEVER fired since
 			// v0.2.192, with zero log lines anywhere in the chain). A quiet tick
 			// proves the timer is alive; state transitions always log.
-			console.log(`[im] progress pump tick: busy=${busy.length}${busy.length ? ` [${busy.map((b) => b.conversationId).join(",")}]` : ""} actions=${actions.map((a) => `${a.conversationId}:${a.kind}${a.kind === "skip" ? `/${a.reason}` : ""}`).join(",") || "none"}`);
+			const yieldedNote = dedicated.length > 0 ? ` yielded=${dedicated.length} [${dedicated.map((d) => d.conversationId).join(",")}]` : "";
+			console.log(`[im] progress pump tick: busy=${busy.length}${busy.length ? ` [${busy.map((b) => b.conversationId).join(",")}]` : ""} actions=${actions.map((a) => `${a.conversationId}:${a.kind}${a.kind === "skip" ? `/${a.reason}` : ""}`).join(",") || "none"}${yieldedNote}`);
 			for (const action of actions) {
 				if (action.kind === "fire") {
 					const intervalMs = intervals.get(action.conversationId)!;
@@ -441,6 +463,17 @@ export class IMAdapterManager {
 
 	setProgressPusher(fn: (conversationId: string, text: string, occurrenceId: string) => Promise<PushResult>): void {
 		this.onProgressPush = fn;
+	}
+
+	/** Injected by main.ts: conversations whose run carries a dedicated progress
+	 * notifier (worker runs, scheduled runs, work windows). The pump YIELDS to
+	 * those — two interleaved reporters on one run read as "two notes 2 minutes
+	 * apart" (field 2026-11-16). A probe, not a list: the notifier's lifetime
+	 * stays owned by whoever created it. */
+	private dedicatedNotifierProbe?: (conversationId: string) => boolean;
+
+	setDedicatedNotifierProbe(fn: (conversationId: string) => boolean): void {
+		this.dedicatedNotifierProbe = fn;
 	}
 
 
