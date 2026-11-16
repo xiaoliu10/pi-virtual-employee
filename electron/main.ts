@@ -1434,6 +1434,9 @@ ${tailForProgress(decision.text)}`;
 				log: (level, msg) => console.warn(`[sched:progress] ${level} ${msg}`),
 			});
 			notifier.start();
+			// Registered so the IM pump yields this run (see the wiring at
+			// setDedicatedNotifierProbe); removed in the finally alongside stop().
+			dedicatedNotifierRuns.add(execConvId);
 			let sendResult: Awaited<ReturnType<typeof engine.send>>;
 			try {
 				sendResult = await engine.send(agent, scheduledTimePrefix() + task.prompt, {
@@ -1465,6 +1468,7 @@ ${tailForProgress(decision.text)}`;
 				runAlive = false;
 				notifier.stop();
 				await notifier.drain(5_000);
+				dedicatedNotifierRuns.delete(execConvId);
 				// Scheduled runs are fire-and-forget: each run uses a unique
 				// conversation id, so its browser page can never be reused. Close it
 				// to avoid leaking a Page (and its tab) per fire.
@@ -1723,6 +1727,15 @@ ${tailForProgress(decision.text)}`;
 	// the engine instead, so reporting follows the WORK, not the request.
 	im.setProgressPusher((conversationId, text, occurrenceId) =>
 		im.pushToConversation(conversationId, text, { occurrenceId, kind: "chat-progress" }));
+	// DEDICATED-NOTIFIER YIELD (field 2026-11-16, box Nova): runs that carry
+	// their own progress notifier must not ALSO be pumped — the two lines
+	// interleaved into "two notes 2 minutes apart" on the same group chat. The
+	// probe is lazy, so wiring it before the services are constructed is fine.
+	const dedicatedNotifierRuns = new Set<string>();
+	im.setDedicatedNotifierProbe((conversationId) =>
+		workerService.hasActiveNotifier(conversationId)
+		|| workService.hasActiveNotifier(conversationId)
+		|| dedicatedNotifierRuns.has(conversationId));
 	im.startProgressPump();
 	// Start ticking only after IM adapters have connected, so an overdue task fired
 	// during startup can immediately push its result instead of missing the channel.

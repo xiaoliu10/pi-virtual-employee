@@ -171,6 +171,12 @@ export function buildRecoveryBrief(records: TurnRecord[], max = RECOVERY_BRIEF_M
 const DEFAULT_MAX_CONCURRENT = 5;
 
 export class WorkService<Session extends WorkSession> {
+	/** Whether THIS conversation's window carries the dedicated progress notifier
+	 * (the IM pump yields to it — see manager.pumpTick and the field note there). */
+	hasActiveNotifier(conversationId: string): boolean {
+		return this.activeNotifiers.has(conversationId);
+	}
+
 	private running = false;
 	private recovered = false;
 	private unsubscribe?: () => void;
@@ -181,6 +187,10 @@ export class WorkService<Session extends WorkSession> {
 	 * by design: the durable facts (status flip, notice push) are already
 	 * persisted; only the FIRST-window brief is a process-lifetime concern. */
 	private readonly recoveredItems = new Set<string>();
+	/** conversationId → window with a live dedicated progress notifier. The IM
+	 * pump yields to these (see manager.pumpTick) so one window never gets two
+	 * interleaved reporters (field 2026-11-16). */
+	private readonly activeNotifiers = new Set<string>();
 	/** Running windows, keyed by work-item id. Bounded by maxConcurrent. */
 	private readonly active = new Set<ActiveWindow<Session>>();
 	private readonly maxConcurrent: number;
@@ -520,6 +530,7 @@ export class WorkService<Session extends WorkSession> {
 				// can never land after the window's completion push (v0.2.162 P2-1).
 				const notifier = this.opts.progress?.(item, active.session, convId);
 				notifier?.start();
+				if (notifier) this.activeNotifiers.add(convId);
 				try {
 				for (;;) {
 						result = await this.opts.send(active.session, prefix + (turn === 0 ? "请按目标与执行条件推进工作。" : "继续。"), fresh.created_by, fresh.origin_conversation ?? undefined, fresh.created_channel ?? undefined);
@@ -543,6 +554,7 @@ export class WorkService<Session extends WorkSession> {
 					notifier?.stop();
 					// Bounded: a wedged relay must not hold the window open.
 					await notifier?.drain(5_000).catch(() => {});
+					this.activeNotifiers.delete(convId);
 				}
 				if (result.error) throw new Error(result.error);
 				if (result.deterministic) throw new Error("模型服务中断，未产出回复");

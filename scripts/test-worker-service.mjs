@@ -1241,3 +1241,24 @@ test("an input-request handoff still captures its answer even when stone cold", 
 	await flush();
 	assert.equal(h.sends.length, 1, "the answer reaches the asking session");
 });
+
+test("the run's dedicated notifier is registered while alive and gone when settled (pump yield source)", async () => {
+	const seen = [];
+	const { h, service } = harness({ service: {
+		progress: (task, session) => {
+			seen.push(task.conversationId);
+			return { start() {}, stop() {}, drain: async () => {}, resetBudget() {} };
+		},
+		send: async (session, message) => {
+			seen.push({ cid: session.cid, alive: service.hasActiveNotifier(session.cid) });
+			return { reply: "统计完成：最近7天共 37 笔。" };
+		},
+	}});
+	const w = service.spawn({ instruction: "统计最近7天对账结果", sourceConversation: "dt:group:g1", createdBy: "ma1", maxMinutes: 10 });
+	service.start(); await flush();
+	const cid = h.store.get(w.id).conversation_id;
+	assert.ok(seen.includes(cid), "the notifier is created for the run's own conversation");
+	const during = seen.find((x) => typeof x === "object" && x.cid === cid);
+	assert.ok(during && during.alive === true, "the registry must hold the entry while the run is alive");
+	assert.equal(service.hasActiveNotifier(cid), false, "the registry entry must die with the run");
+});
