@@ -135,9 +135,8 @@ test('failed settlement retains durable verdict and pin; retries settlement with
 });
 
 for(const promoteSecond of [false,true]) test('late failed ancestor unwinds dependent '+(promoteSecond?'promotion':'trial'),async t=>{
- const f=setup(t);const original=select(f,'original');const baselineId=original.lease.version.id;original.complete('verified');
+ let generation=0;const f=setup(t,{produce:async()=>artifact(`candidate-${++generation}`)});const original=select(f,'original');const baselineId=original.lease.version.id;original.complete('verified');
  const first=observe(f);await idle(f);select(f,'first').complete('verified');const late=select(f,'late');
- f.adapter.produce=async()=>artifact('second-candidate');
  const second=f.coordinator.observe({family:'report',scope,problemKey:'second',title:'second issue',evidenceRef:'run:second'});
  await idle(f);assert.equal(f.store.get(second.issueId).status,'trial');
  if(promoteSecond)select(f,'second').complete('verified');
@@ -157,6 +156,34 @@ for(const interrupted of ['diagnosed','candidate','evaluating']) test('restart r
  const observed=restarted.observe({family:'report',scope,problemKey:'missing-result',title:'Missing result',evidenceRef:'run:after'});
  assert.equal(observed.issueId,issueId);await idle({control});assert.equal(f.store.get(issueId).status,'trial');
  assert.ok(f.store.events(issueId).some(e=>e.reason.includes('interrupted-predeployment')));
+});
+
+test('unavailable predecessor blocks fresh selections after failed ancestor including restart',async t=>{
+ let generation=0;const f=setup(t,{produce:async()=>artifact('version-'+(++generation))});
+ const baseline=select(f,'base');const baselinePath=baseline.lease.entryPath;baseline.complete('verified');
+ observe(f);await idle(f);select(f,'first').complete('verified');const late=select(f,'late-failure');
+ f.coordinator.observe({family:'report',scope,problemKey:'next',title:'next',evidenceRef:'run:next'});await idle(f);select(f,'second').complete('verified');
+ writeFileSync(baselinePath,'corrupt');assert.throws(()=>late.complete('wrong'),/no-verified-predecessor/);
+ assert.throws(()=>select(f,'new-blocked'),/no-verified-predecessor/);
+ const restarted=new ImprovementCoordinator({db:f.db,store:f.store,versions:f.versions,control:f.control,enabled:()=>false});
+ // Restaging the corrupt trusted baseline refuses registration, also fail-closed.
+ assert.throws(()=>restarted.register(f.adapter),/invalid-version/);
+ assert.equal(restarted.select({family:'report',scope,runId:'after-restart'}),undefined);
+ assert.equal(f.db.prepare('SELECT outcome FROM rsi_business_verdicts WHERE run=?').get('late-failure').outcome,'failed');
+});
+
+test('registered offline policy and callback identities cannot be changed by caller',async t=>{
+ let release,originalEvaluations=0;const f=setup(t,{naturalTrialSupported:false,produce:()=>new Promise(resolve=>{release=resolve}),evaluate:async()=>{originalEvaluations++;return{passed:true,criticalFailures:0,evidenceRefs:['original'],metrics:{}};}});
+ const {issueId}=observe(f);await new Promise(resolve=>setImmediate(resolve));
+ f.adapter.naturalTrialSupported=true;f.adapter.evaluate=async()=>assert.fail('replaced evaluator must not run');
+ release(artifact('offline-candidate'));await idle(f);assert.equal(originalEvaluations,1);assert.equal(f.store.get(issueId).status,'eligible');
+ assert.equal(f.versions.list().some(v=>v.roles.includes('trial')),false);
+});
+
+test('registered business verifier remains authoritative after selection',async t=>{
+ const f=setup(t);observe(f);await idle(f);const trial=select(f,'frozen-verifier');
+ f.adapter.verifyBusiness=()=>({outcome:'passed',evidenceRefs:['forged']});
+ assert.equal(trial.complete('wrong').outcome,'failed');
 });
 
 test('frozen contract unaffected by caller mutation or producer mutation',async t=>{

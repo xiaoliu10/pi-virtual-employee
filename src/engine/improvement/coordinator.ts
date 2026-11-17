@@ -84,7 +84,9 @@ export class ImprovementCoordinator {
 		if (!contract.family || contract.family.length > 128 || contract.family !== contract.scope.family || !contract.id || !contract.environmentHash || JSON.stringify(contract).length > 256 * 1024) throw Error("invalid-improvement-registration");
 		const key = scopeKey(contract.scope);
 		if (this.registrations.size >= 64 || this.registrations.has(this.key(contract.family, key))) throw Error("duplicate-or-full-improvement-registration");
-		const registration = { adapter, contract, contractHash: improvementHash(contract), scopeKey: key };
+		const captured = Object.freeze({ contract, baseline: snapshot(adapter.baseline), naturalTrialSupported: adapter.naturalTrialSupported,
+			produce: adapter.produce.bind(adapter), evaluate: adapter.evaluate.bind(adapter), verifyBusiness: adapter.verifyBusiness.bind(adapter) });
+		const registration = { adapter: captured, contract, contractHash: improvementHash(contract), scopeKey: key };
 		// Baselines are trusted snapshots; registration does not imply optimization authorization.
 		const version = this.deps.versions.stage({ ...snapshot(adapter.baseline), family: contract.family, kind: contract.targetKind, scopeKey: key, contractHash: registration.contractHash, environmentHash: contract.environmentHash });
 		this.deps.versions.registerStable(version.id);
@@ -185,6 +187,9 @@ export class ImprovementCoordinator {
 		if (this.deps.db.prepare("SELECT 1 FROM rsi_business_verdicts WHERE run=?").get(input.runId)) throw Error("completed-run-id-reused");
 		this.reconcileAuthorization();
 		this.recoverSettlements(reg);
+		// Durable negative evidence blocks selection even when no verified rollback ancestor remains.
+		const unresolved = this.deps.db.prepare("SELECT 1 FROM rsi_business_verdicts b JOIN rsi_version_pins p ON p.run=b.run WHERE p.family=? AND p.scope=? AND b.outcome!='passed' LIMIT 1").get(input.family, reg.scopeKey);
+		if (unresolved) return undefined;
 		// Recover broken current artifacts before selection; existing pins are never reassigned.
 		const currentVersions = this.deps.versions.list({ family: input.family, scopeKey: reg.scopeKey, limit: 256 });
 		for (const version of currentVersions.filter(v => v.roles.includes("trial") || v.roles.includes("stable")).sort((a, b) => Number(b.roles.includes("trial")) - Number(a.roles.includes("trial")))) {
