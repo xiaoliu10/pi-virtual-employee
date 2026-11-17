@@ -75,6 +75,16 @@ test('rollback remains admin-only and available while disabled',async t=>{
  assert.equal(calls,1);
 });
 
+test('natural corrections and permission refusals retain scope without changing permissions',t=>{
+ const f=fixture(t);const event={kind:'turn',id:'t1',conversationId:'chat',actorId:'alice',status:'ok',correction:true,retries:0};
+ f.runtime.observeTelemetry(event);assert.equal(f.store.list().length,0);
+ f.config.update({rsi:{enabled:true}});const security=JSON.stringify(f.config.all().security);
+ f.runtime.observeTelemetry(event);f.runtime.observeTelemetry({...event,id:'t2',actorId:'bob'});
+ f.runtime.observeTelemetry({kind:'tool',id:'tool1',conversationId:'chat',name:'read_private',ok:false,refused:true});
+ const rows=f.store.list();assert.equal(rows.length,3);assert.equal(rows.filter(r=>r.dimension==='experience').length,2);
+ assert.equal(rows.find(r=>r.dimension==='safety').status,'observed');assert.equal(JSON.stringify(f.config.all().security),security);
+});
+
 test('persistence errors are visible and do not lose in-memory process completion',t=>{
  const f=fixture(t); f.config.update({rsi:{enabled:true}});
  f.store.startRun=()=>{throw Error('database failure');};

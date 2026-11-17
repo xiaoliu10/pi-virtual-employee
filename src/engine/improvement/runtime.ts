@@ -5,6 +5,7 @@ import type { RunFinished, RunObserver, RunStarted } from "../run-lifecycle.js";
 import type { ImprovementControl } from "./control.js";
 import type { ImprovementRunTracker } from "./run-tracker.js";
 import type { ImprovementCoordinator } from "./coordinator.js";
+import type { TelemetryObservation } from "../../db/telemetry-store.js";
 
 /** Wires opt-in evidence capture to the always-on in-memory process leases. */
 export class ImprovementRuntime implements RunObserver {
@@ -68,6 +69,21 @@ export class ImprovementRuntime implements RunObserver {
 			}
 			this.changed();
 		} catch { this.diagnostic("terminal-evidence-unavailable"); }
+	}
+	observeTelemetry(event: TelemetryObservation): void {
+		if (!this.enabled()) return;
+		if (event.kind === "tool" && event.ok && !event.refused) return;
+		if (event.kind === "turn" && event.status === "ok" && !event.correction && event.retries === 0) return;
+		try {
+			const correction = event.kind === "turn" && event.correction;
+			const refusal = event.kind === "tool" && event.refused;
+			const signature = event.kind === "turn" ? (correction ? "correction" : event.status === "ok" ? "retry" : event.status) : createHash("sha256").update(event.name).digest("hex");
+			const issue = this.deps.store.observe({ key: `${event.kind}:${signature}`, title: correction ? "用户反馈需要纠正" : refusal ? "操作被权限门禁拒绝" : "任务出现可诊断失败",
+				dimension: correction ? "experience" : refusal ? "safety" : "reliability", targetKind: correction ? "rules" : "workflow",
+				scope: { family: event.kind === "turn" ? "interaction" : `tool:${signature}`, conversationId: event.conversationId, ...(event.kind === "turn" && event.actorId ? { ownerId: event.actorId } : {}) },
+				evidenceRefs: [`${event.kind}:${event.id}`], summary: refusal ? "权限拒绝是保护性结果；不能通过扩大权限修复。" : "弱信号已记录；尚无独立业务验收，保留诊断建议。" });
+			this.lastActivityAt = Date.now(); this.deps.onIssue?.(issue.id); this.changed();
+		} catch { this.diagnostic("telemetry-evidence-unavailable"); }
 	}
 	rollback(issueId: string): { ok: boolean; reason?: string } {
 		if (typeof issueId !== "string" || issueId.length > 200) return { ok: false, reason: "invalid-issue" };

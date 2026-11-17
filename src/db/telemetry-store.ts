@@ -198,8 +198,17 @@ export function looksLikeCorrection(text: string): boolean {
 	return /(不对|错了|不是这个|又错|搞错|理解错|我说的是|我不是说|应该是|who said|again wrong|that'?s wrong|not what i (asked|said))/i.test(t);
 }
 
+export type TelemetryObservation =
+	| { kind: "turn"; id: string; conversationId: string; actorId?: string; status: TurnStatus; correction: boolean; retries: number }
+	| { kind: "tool"; id: string; conversationId: string; name: string; ok: boolean; refused: boolean };
+
 export class TelemetryStore {
+	private observers = new Set<(event: TelemetryObservation) => void>();
 	constructor(private readonly db: DB) {}
+	subscribe(observer: (event: TelemetryObservation) => void): () => void { this.observers.add(observer); return () => { this.observers.delete(observer); }; }
+	private emit(event: TelemetryObservation): void {
+		for (const observer of this.observers) { try { observer({ ...event }); } catch { /* Observers cannot invalidate recorded telemetry. */ } }
+	}
 
 	/** Insert one finished turn. Best-effort by contract: callers wrap in try/catch. */
 	recordTurn(input: RecordTurnInput): void {
@@ -231,16 +240,18 @@ export class TelemetryStore {
 				input.correction ? 1 : 0,
 				input.replyLen ?? 0,
 			);
+		this.emit({ kind: "turn", id: input.turnId, conversationId: input.conversationId, actorId: input.actorId, status: input.status, correction: input.correction === true, retries: input.retries ?? 0 });
 	}
 
 	/** Insert one tool call. */
 	recordTool(input: RecordToolInput): void {
+		const id = randomUUID();
 		this.db
 			.prepare(
 				"INSERT INTO tool_events (id, conversation_id, turn_id, name, started_at, duration_ms, ok, refused, refused_capability, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
-				randomUUID(),
+				id,
 				input.conversationId,
 				input.turnId ?? null,
 				input.name,
@@ -251,6 +262,7 @@ export class TelemetryStore {
 				input.refusedCapability ?? null,
 				truncate(input.error) ?? null,
 			);
+		this.emit({ kind: "tool", id, conversationId: input.conversationId, name: input.name, ok: input.ok, refused: input.refused === true });
 	}
 
 	/** Aggregate the window. `conversationId` set ⇒ only that chat's rows count. */
