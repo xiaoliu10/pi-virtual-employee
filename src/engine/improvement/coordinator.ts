@@ -27,6 +27,8 @@ export interface BusinessVerdict { outcome: "passed" | "failed" | "unknown"; evi
 export interface ImprovementAdapter {
 	contract: FrozenImprovementContract;
 	baseline: CandidateArtifact;
+	/** False means offline evidence only: retain recommendation without natural trial. */
+	naturalTrialSupported?: boolean;
 	/** Bounded producer, isolated from tools and evaluator writes. */
 	produce(input: { baseline: CandidateArtifact; signal: AbortSignal }): Promise<CandidateArtifact | undefined>;
 	evaluate(input: { baseline: CandidateArtifact; candidate: CandidateArtifact; contract: FrozenImprovementContract; signal: AbortSignal }): Promise<IndependentEvaluation>;
@@ -139,7 +141,8 @@ export class ImprovementCoordinator {
 					this.deps.versions.markQuarantined(candidateVersion!.id);
 					this.move(issueId, "evaluating", "rejected", "independent-evaluation-rejected"); return;
 				}
-				this.move(issueId, "evaluating", "eligible", "frozen-contract-passed-production-benefit-unmeasured");
+				this.move(issueId, "evaluating", "eligible", reg.adapter.naturalTrialSupported === false ? "offline-only-no-trustworthy-natural-oracle" : "frozen-contract-passed-production-benefit-unmeasured");
+				if (reg.adapter.naturalTrialSupported === false) return;
 				const authorization = () => permit.current() && this.current(reg, permit.generation) && this.deps.store.authorizeCandidate({ candidateId, receiptId,
 					generation: permit.generation, baselineHash: baselineLease!.version.id, contractHash: reg.contractHash, environmentHash: reg.contract.environmentHash });
 				if (!this.deps.versions.startTrial({ candidateId: candidateVersion!.id, expectedStableId: baselineLease!.version.id, authorize: authorization })) throw Error("trial-cas-refused");
