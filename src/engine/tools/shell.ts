@@ -34,6 +34,8 @@ import { dirname } from "node:path";
 import type { ConfigStore } from "../../db/config-store.js";
 import { MAX_TIMEOUT_SEC } from "../../shared/timeouts.js";
 import { CommandSession } from "../command-session.js";
+import type { ObservationSession, createProcessObservationHook } from "../improvement/process-observation-adapter.js";
+import type { ObservationLogPage, ProcessLogObserver } from "../improvement/process-observation-oracle.js";
 import { commandOutcome, notifyRunObserver, type RunContext, type RunObserver, type RunStarted } from "../run-lifecycle.js";
 import { maskId, refuse, isSchedulerActor, isExplicitConfirmation, type ActorContext } from "./admin.js";
 import { gateDangerousKillForCommand, handleProcessHygieneAction, type ProcessHygieneParams } from "./process-hygiene.js";
@@ -88,6 +90,7 @@ function gateCommandRole(
 }
 
 export interface ShellToolDeps {
+	processObservation?: ReturnType<typeof createProcessObservationHook>;
 	/** Trusted process lifetime notifications; independent of optimization settings. */
 	runObserver?: RunObserver;
 	config: ConfigStore;
@@ -117,6 +120,7 @@ function audit(path: string | undefined, event: Record<string, unknown>): void {
 }
 
 interface SessionEntry {
+	observation?: ObservationSession;
 	runContext: RunContext;
 	process: CommandSession;
 	command: string;
@@ -141,7 +145,10 @@ function sessionsFor(config: ConfigStore): Map<string, SessionEntry> {
 	}
 	const cutoff = Date.now() - SESSION_RETENTION_MS;
 	for (const [id, entry] of sessions) {
-		if (entry.process.endedAt !== null && (entry.process.endedAt < cutoff || sessions.size >= MAX_RETAINED_SESSIONS)) sessions.delete(id);
+		if (entry.process.endedAt !== null && (entry.process.endedAt < cutoff || sessions.size >= MAX_RETAINED_SESSIONS)) {
+			try { entry.observation?.dispose(); } catch { /* Cleanup cannot prevent session eviction. */ }
+			sessions.delete(id);
+		}
 	}
 	return sessions;
 }
@@ -152,7 +159,10 @@ export function hasActiveShellCommands(config: ConfigStore): boolean {
 
 /** Application-owned sessions end on app shutdown, including detached POSIX groups. */
 export function disposeShellCommands(config: ConfigStore): void {
-	for (const entry of sessionStores.get(config)?.values() ?? []) entry.process.stop();
+	for (const entry of sessionStores.get(config)?.values() ?? []) {
+		entry.process.stop();
+		try { entry.observation?.dispose(); } catch { /* Shutdown preserves unknown outcome. */ }
+	}
 	sessionStores.delete(config);
 }
 
@@ -396,7 +406,7 @@ export function wrapWindowsShellCommand(command: string): string {
 }
 
 /** Spawn once and retain supervision independently of any tool's wait. */
-function startCommand(command: string, timeoutSec: number, workingDir?: string): { process: CommandSession; closed: Promise<void> } {
+function startCommand(command: string, timeoutSec: number, workingDir?: string, observer?: ProcessLogObserver): { process: CommandSession; closed: Promise<void> } {
 	const plan = planExecution(command);
 	const common = {
 		stdio: ["ignore", "pipe", "pipe"] as ("ignore" | "pipe" | "ipc" | number)[],
@@ -419,12 +429,12 @@ function startCommand(command: string, timeoutSec: number, workingDir?: string):
 	// CommandSession.stop() settles early. Keep the observer lease until actual
 	// close (including failed spawn), without changing existing stop/poll behavior.
 	const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
-	return { process: new CommandSession(child, timeoutSec, killProcessTree), closed };
+	return { process: new CommandSession(child, timeoutSec, killProcessTree, observer), closed };
 }
 
-function sessionResult(entry: SessionEntry, offset?: number) {
+function sessionResult(entry: SessionEntry, offset?: number, verifiedPage?: ObservationLogPage) {
 	const proc = entry.process;
-	const log = proc.readLog(offset);
+	const log = verifiedPage ?? proc.readLog(offset);
 	const timeoutKey = entry.background ? "backgroundTimeoutSec" : "timeoutSec";
 	const state = proc.status === "running" ? "⏳ 仍在运行；等待结束不会终止进程，请继续用 manage_process poll/log 跟踪。"
 		: proc.status === "timed_out" ? `⏱️ 命令超过 ${proc.timeoutSec} 秒未结束，已请求强制终止进程树（可能未完成任务）。可调整 capabilities.shell.${timeoutKey}。`
@@ -526,8 +536,16 @@ export async function executeCommand(
 			if ([...sessions.values()].filter((entry) => entry.process.status === "running").length >= MAX_RUNNING_COMMANDS) {
 				return refuse(`已有 ${MAX_RUNNING_COMMANDS} 条命令在运行，请先用 manage_process 查看或结束已有任务。`);
 			}
-			const { process: proc, closed } = startCommand(raw, timeoutSec, cwd);
 			const runContext: RunContext = input.runContext ? { runId: input.runContext.runId, scriptPath: input.runContext.scriptPath, versionId: input.runContext.versionId, taskId: input.runContext.taskId } : { runId: randomUUID() };
+			let observation: ObservationSession | undefined;
+			if (background && runContext.scriptPath) {
+				try { observation = deps.processObservation?.attach({ runId: runContext.runId, conversationId: deps.conversationId, ownerId: gate.actor.senderId }); }
+				catch { /* Optional observation cannot prevent authorized execution. */ }
+			}
+			let startedCommand: ReturnType<typeof startCommand>;
+			try { startedCommand = startCommand(raw, timeoutSec, cwd, observation?.observer); }
+			catch (error) { try { observation?.dispose(); } catch { /* Never retry a spawn here. */ } throw error; }
+			const { process: proc, closed } = startedCommand;
 			const observer = deps.runObserver;
 			const started: RunStarted = { ...runContext, processSessionId: proc.id, conversationId: deps.conversationId, startedAt: proc.startedAt, background };
 			// A spawn attempt gets a terminal not-started record on OS spawn failure.
@@ -536,7 +554,7 @@ export async function executeCommand(
 				const endedAt = Date.now();
 				notifyRunObserver(observer, "finished", { ...started, endedAt, durationMs: endedAt - started.startedAt, status: proc.status, code: proc.code, outcome: commandOutcome(proc.status, proc.code) });
 			});
-			const entry: SessionEntry = { runContext, process: proc, command: raw, conversationId: deps.conversationId, ownerId: gate.actor.senderId, channel: via, background };
+			const entry: SessionEntry = { observation, runContext, process: proc, command: raw, conversationId: deps.conversationId, ownerId: gate.actor.senderId, channel: via, background };
 			sessions.set(proc.id, entry);
 			console.log(`[shell] run_command by ${actorId} (${via}) session=${proc.id} background=${background} timeout=${timeoutSec}s: ${raw}`);
 			audit(deps.auditLogPath, { event: "start", actor: actorId, channel: via, sessionId: proc.id, command: raw, cwd: cwd ?? null, timeoutSec, background });
@@ -694,6 +712,18 @@ export function createManageProcessTool(deps: ShellToolDeps): AgentTool {
 			} else if (action === "kill") {
 				audit(deps.auditLogPath, { event: "kill", actor: maskId(gate.actor.senderId), sessionId: entry.process.id });
 				entry.process.stop();
+			}
+			if ((action === "log" || action === "poll") && entry.observation && !signal?.aborted) {
+				try {
+					const prepared = entry.observation.prepare(value => entry.process.readLog(value), offset, signal);
+					if (prepared) {
+						const result = sessionResult(entry, offset, prepared.page);
+						prepared.commit();
+						return result;
+					}
+				} catch {
+					return { content: [{ type: "text", text: "日志观察校验未完成，本次未返回日志页。进程未被重启或重放；请使用显式 offset 核对日志，勿据此认定业务成功。" }], details: { sessionId: entry.process.id, observationFailed: true }, isError: true };
+				}
 			}
 			return sessionResult(entry, offset);
 		},
