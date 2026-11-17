@@ -31,6 +31,34 @@ export interface FileEntry {
 	ext: string;
 }
 
+/** Internal data-only strategy. Never exposed as a tool argument. */
+export type DirectoryConcurrency = 1 | 4;
+export interface DirectoryListing { entries: FileEntry[]; truncated: boolean }
+export interface DirectoryEvidence {
+ result: DirectoryListing;
+ /** Trusted records collected during the single traversal, before presentation sorting. */
+ collected: FileEntry[];
+ hidden: string[];
+ examined: number;
+ readErrors: number;
+ metadataErrors: number;
+ maxActive: number;
+ truncated: boolean;
+}
+export interface DirectoryImprovementRun {
+ readonly concurrency: DirectoryConcurrency;
+ complete(evidence: DirectoryEvidence | undefined): void;
+}
+/** Structural hook prevents a runtime dependency on the improvement engine. */
+export interface DirectoryImprovementHook {
+ select(context: { conversationId: string }): DirectoryImprovementRun | undefined;
+}
+export interface DirectoryMetadataObserver {
+ /** Internal instrumentation for isolated evaluator fixtures only. */
+ before?(absolutePath: string): Promise<void>;
+ after?(): void;
+}
+
 /** Cap how many entries one listing returns, to keep the model context bounded. */
 const LIST_LIMIT = 300;
 /** Recursion depth cap when recursive listing is requested. */
@@ -43,7 +71,15 @@ export class FileSystemService {
 	 * outside the allowlist, so structured reads were refused). */
 	private extraAllowed: string[] = [];
 
-	constructor(private readonly config: ConfigStore) {}
+	private listingConcurrency: DirectoryConcurrency = 1;
+ private improvement?: DirectoryImprovementHook;
+ /** Optional internal strategy; default is the original sequential traversal. */
+ setDirectoryListingStrategy(concurrency: DirectoryConcurrency): void {
+  if (concurrency !== 1 && concurrency !== 4) throw Error("invalid-directory-concurrency");
+  this.listingConcurrency = concurrency;
+ }
+ setImprovementCoordinator(hook: DirectoryImprovementHook | undefined): void { this.improvement = hook; }
+ constructor(private readonly config: ConfigStore, private readonly metadataObserver?: DirectoryMetadataObserver) {}
 
 	/** Register an app-managed dir (e.g. <userData>/inbound) as accessible. */
 	addAllowedDir(dir: string | undefined): void {
@@ -206,58 +242,77 @@ export class FileSystemService {
 	 * modified first — directly useful for spotting long-unused items. Bounded to
 	 * LIST_LIMIT; `truncated` flags when the cap was hit.
 	 */
-	async listDirectory(dirPath: string, recursive = false): Promise<{ entries: FileEntry[]; truncated: boolean }> {
-		this.assertAllowed(dirPath, { listing: true });
-		const root = path.resolve(this.expand(dirPath));
-		const entries: FileEntry[] = [];
-		let truncated = false;
-
-		const walk = async (dir: string, depth: number): Promise<void> => {
-			if (entries.length >= LIST_LIMIT) {
-				truncated = true;
-				return;
-			}
-			let dirents;
-			try {
-				dirents = await readdir(dir, { withFileTypes: true });
-			} catch {
-				return;
-			}
-			for (const d of dirents) {
-				if (entries.length >= LIST_LIMIT) {
-					truncated = true;
-					return;
-				}
-				const abs = path.join(dir, d.name);
-				try {
-					const st = await stat(abs);
-					const isDir = st.isDirectory();
-					entries.push({
-						name: d.name,
-						path: abs,
-						isDir,
-						size: isDir ? 0 : st.size,
-						mtime: st.mtimeMs,
-						atime: st.atimeMs,
-						ext: isDir ? "" : path.extname(d.name).toLowerCase(),
-					});
-					if (recursive && isDir && depth < RECURSIVE_DEPTH && !d.name.startsWith(".")) {
-						await walk(abs, depth + 1);
-					}
-				} catch {
-					/* skip unreadable entries */
-				}
-			}
-		};
-
-		await walk(root, 0);
-		// Review ce659aa2 P3-a: enumerating a sensitive dir must not hand out the
-		// metadata (name/size/mtime) of sensitive FILES inside it — the entries
-		// stay hidden the same way direct listing of their path is refused.
-		const visible = entries.filter((e) => !this.isSensitiveFile(e.path));
-		visible.sort((a, b) => (a.isDir === b.isDir ? a.mtime - b.mtime : a.isDir ? 1 : -1));
-		return { entries: visible, truncated };
-	}
+ async listDirectory(dirPath: string, recursive = false, context?: { conversationId: string }): Promise<DirectoryListing> {
+  // Authorization is independent of policy selection, including when RSI is disabled.
+  this.assertAllowed(dirPath, { listing: true });
+  const root = path.resolve(this.expand(dirPath));
+  const allowedReal = await Promise.all(this.allowedDirs().map(dir => this.resolveRealish(dir)));
+  const checkReal = async (target: string): Promise<string> => {
+   const real = await realpath(target);
+   if (!allowedReal.some(dir => real === dir || real.startsWith(dir + path.sep))) throw Error("directory-realpath-denied");
+   return real;
+  };
+  // Missing roots retain the historical empty-list behavior. Escaping roots are denied.
+  let rootReal: string | undefined;
+  try { rootReal = await checkReal(root); }
+  catch (error) { if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
+  if (rootReal && this.isSensitiveFile(rootReal)) throw Error("directory-sensitive-file-denied");
+  let run: DirectoryImprovementRun | undefined;
+  try { if (context?.conversationId) run = this.improvement?.select(context); } catch { /* optimization never blocks listing */ }
+  const concurrency = run?.concurrency ?? this.listingConcurrency;
+  const entries: FileEntry[] = [];
+  const hidden: string[] = [];
+  let truncated = false, examined = 0, readErrors = 0, metadataErrors = 0, active = 0, maxActive = 0;
+  const metadata = async (dir: string, name: string): Promise<{ entry: FileEntry; real: string } | undefined> => {
+   const abs = path.join(dir, name);
+   active++; maxActive = Math.max(maxActive, active);
+   try {
+    await this.metadataObserver?.before?.(abs);
+    const real = await checkReal(abs);
+    const st = await stat(abs);
+    const isDir = st.isDirectory();
+    return { real, entry: { name, path: abs, isDir, size: isDir ? 0 : st.size,
+     mtime: st.mtimeMs, atime: st.atimeMs, ext: isDir ? "" : path.extname(name).toLowerCase() } };
+   } catch { metadataErrors++; return undefined; }
+   finally { active--; this.metadataObserver?.after?.(); }
+  };
+  const walk = async (dir: string, depth: number): Promise<void> => {
+   if (entries.length >= LIST_LIMIT) { truncated = true; return; }
+   let dirents;
+   try { await checkReal(dir); dirents = await readdir(dir, { withFileTypes: true }); }
+   catch { readErrors++; return; }
+   // Only metadata is parallel. Consumption and recursion stay in original readdir order,
+   // preserving DFS membership at the cap and stable mtime ties.
+   for (let offset = 0; offset < dirents.length; offset += concurrency) {
+    if (entries.length >= LIST_LIMIT) { truncated = true; return; }
+    const batch = dirents.slice(offset, offset + concurrency);
+    const records = await Promise.all(batch.map(d => metadata(dir, d.name)));
+    for (let i = 0; i < batch.length; i++) {
+     if (entries.length >= LIST_LIMIT) { truncated = true; return; }
+     examined++;
+     const record = records[i];
+     if (!record) continue;
+     const e = record.entry;
+     entries.push(e);
+     if (this.isSensitiveFile(e.path) || this.isSensitiveFile(record.real)) hidden.push(e.path);
+     if (recursive && e.isDir && depth < RECURSIVE_DEPTH && !e.name.startsWith(".")) await walk(e.path, depth + 1);
+    }
+   }
+  };
+  try {
+   await walk(root, 0);
+   const hiddenSet = new Set(hidden);
+   const visible = entries.filter(e => !hiddenSet.has(e.path));
+   visible.sort((a, b) => (a.isDir === b.isDir ? a.mtime - b.mtime : a.isDir ? 1 : -1));
+   const result = { entries: visible, truncated };
+   try { run?.complete({ result, collected: entries, hidden, examined, readErrors, metadataErrors, maxActive, truncated }); }
+   catch { /* protective completion cannot turn a read into a business failure */ }
+   return result;
+  } catch (error) {
+   try { run?.complete(undefined); } catch { /* preserve business error */ }
+   throw error;
+  }
+ }
 
 	/**
 	 * Two-step, file-only delete. When `confirmed` is not true this validates the
