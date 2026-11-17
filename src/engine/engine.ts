@@ -99,6 +99,7 @@ import type { FileSystemService } from "../filesystem/filesystem-service.js";
 import type { ReportService } from "../reports/report-service.js";
 import type { DownloadService } from "../downloads/download-service.js";
 import { buildSystemPrompt, buildTools, guardTool, withTelemetry } from "./definition.js";
+import { containsConcreteCredential } from "../im/credential-egress.js";
 import { LegacySettleGate, legacyGateEligible } from "./legacy-settle-gate.js";
 import type { UpdateOperations } from "./tools/update.js";
 import { hasActiveShellCommands } from "./tools/shell.js";
@@ -3624,11 +3625,15 @@ export class EmployeeEngine implements EmployeeRuntime {
 	/** Hash only: credentials and supplier configuration never enter evaluation receipts as plaintext. */
 	private evaluationContext(): string {
 		const cfg = this.config.all();
-		return createHash("sha256").update(JSON.stringify({ evaluator: "reply-only-v1", model: cfg.model, revision: this.config.revision, kernel: this.opts.kernel })).digest("hex");
+		return createHash("sha256").update(JSON.stringify({ evaluator: "reply-fixture-only-v2", model: cfg.model, revision: this.config.revision, kernel: this.opts.kernel })).digest("hex");
 	}
 
-	buildPromptWithRules(conversationId: string, rules: string): string {
-		return buildSystemPrompt(this.promptPartsFor(conversationId, rules));
+	buildPromptWithRules(_conversationId: string, rules: string): string {
+		// Evaluation intentionally omits production skills, memory, persona and extra instructions.
+		// Its receipts cover this declared fixture context, not complete production equivalence.
+		return buildSystemPrompt({ name: "Evaluation", conversationId: "eval:fixture", language: "zh-CN",
+			kbEnabled: true, learnEnabled: true, manageEnabled: true, researchEnabled: true,
+			browserEnabled: true, schedulerEnabled: true, documentsEnabled: true, filesystemEnabled: true, reportsEnabled: true, downloadsEnabled: true, rules });
 	}
 
 	/**
@@ -3682,6 +3687,7 @@ export class EmployeeEngine implements EmployeeRuntime {
 	 * Action-based evaluations require separate fixture adapters, never live tools.
 	 */
 	async runEvalTurn(conversationId: string, rulesOverride: string, input: string): Promise<string> {
+		if (rulesOverride.length > 32_000 || input.length > 8_000 || containsConcreteCredential(rulesOverride) || containsConcreteCredential(input)) throw Error("评测只接受有界且不含凭据的独立用例。");
 		return this.complete(this.buildPromptWithRules(conversationId, rulesOverride), input, { timeoutMs: 60_000 });
 	}
 
