@@ -73,6 +73,11 @@ export class ImprovementCoordinator {
 		catch (error) { this.deps.db.exec(`ROLLBACK TO ${name}`); this.deps.db.exec(`RELEASE ${name}`); throw error; }
 	}
 	private key(family: string, scope: string): string { return JSON.stringify([family, scope]); }
+	/** Read-only recovery probe; never registers or enables an optimizer. */
+	hasStable(input: { family: string; scope: Scope }): boolean {
+		try { return this.deps.versions.list({ family: input.family, scopeKey: scopeKey(input.scope), limit: 256 }).some(v => v.roles.includes("stable") && !v.quarantined && this.deps.versions.verify(v.id)); }
+		catch { return false; }
+	}
 	register(adapter: ImprovementAdapter): void {
 		const contract = snapshot(adapter.contract);
 		if (!contract.family || contract.family.length > 128 || contract.family !== contract.scope.family || !contract.id || !contract.environmentHash || JSON.stringify(contract).length > 256 * 1024) throw Error("invalid-improvement-registration");

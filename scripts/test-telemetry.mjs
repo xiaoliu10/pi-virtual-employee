@@ -82,6 +82,17 @@ const turn = (id, over = {}) => ({
 	...over,
 });
 
+test("observers receive persisted identities without error bodies; failure does not emit", t => {
+ const {telemetry}=stores(t);const seen=[];
+ telemetry.subscribe(()=>{throw Error('observer');});const off=telemetry.subscribe(event=>seen.push(event));
+ telemetry.recordTurn(turn('observed',{correction:true,error:'test-key'}));
+ telemetry.recordTool({conversationId:'dt:test',name:'lookup',ok:false,durationMs:3,error:'sekret'});
+ assert.equal(seen.length,2);assert.equal(seen[0].correction,true);assert.equal(seen[1].kind,'tool');assert.ok(seen[1].id);
+ assert.equal(JSON.stringify(seen).includes('test-key'),false);assert.equal(JSON.stringify(seen).includes('sekret'),false);
+ assert.throws(()=>telemetry.recordTurn(turn('observed')));assert.equal(seen.length,2);
+ off();telemetry.recordTurn(turn('unsubscribed'));assert.equal(seen.length,2);
+});
+
 test("counters reflect what actually happened in a turn", (t) => {
 	const { telemetry } = stores(t);
 	telemetry.recordTurn(turn("t1"));

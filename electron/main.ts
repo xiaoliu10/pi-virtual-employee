@@ -730,6 +730,7 @@ async function main(): Promise<void> {
 	// alongside the other housekeeping sweeps.
 	const telemetry = new TelemetryStore(db);
 	engine.setTelemetryStore(telemetry);
+	const unsubscribeImprovementTelemetry = telemetry.subscribe(event => improvementRuntime.observeTelemetry(event));
 	engine.setProposalStore(new ProposalStore(proposalsDir));
 
 	// Work items (autonomous work phase 2): mined from daily conversations,
@@ -1716,6 +1717,7 @@ ${tailForProgress(decision.text)}`;
 	void startAcp();
 
 	app.on("will-quit", () => {
+		unsubscribeImprovementTelemetry();
 		clearInterval(improvementTick);
 		improvementRuntime.dispose();
 		try {
