@@ -175,3 +175,43 @@ test('capacity fails closed instead of deleting protected or unknown artifacts',
  assert.throws(() => bundles.stage(manifest()), /version-capacity-exhausted/);
  assert.deepEqual(bundles.list(), []);
 });
+
+test('quarantine blocks identical bytes with changed baseline and receipt metadata, including already staged aliases', t => {
+ const { bundles } = setup(t); const { stable, candidate } = pair(bundles);
+ const changed = manifest({ baselineId: candidate.id, contractHash: 'different', files: { 'src/main.mjs': "console.log('candidate')" } });
+ const alias = bundles.stage(changed);
+ bundles.startTrial(trial(candidate, stable)); bundles.rollback(rollback(candidate));
+ assert.throws(() => bundles.stage(changed), /invalid-version/);
+ assert.throws(() => bundles.stage({ ...changed, baselineId: stable.id }), /invalid-version/);
+ assert.equal(bundles.registerStable(alias.id), false);
+ const fresh = bundles.stage(manifest({ files: { 'src/main.mjs': "console.log('fresh')" }, baselineId: stable.id }));
+ bundles.startTrial(trial(fresh, stable)); bundles.acceptTrial(promotion(fresh));
+ const prepared = manifest({ ...changed, baselineId: fresh.id });
+ assert.throws(() => bundles.stage(prepared), /invalid-version/);
+});
+
+test('unique savepoints permit nested ledger authorization and preserve outer rollback', t => {
+ const { bundles, db } = setup(t); const { stable, candidate } = pair(bundles);
+ db.exec('CREATE TABLE ledger(receipt TEXT)');
+ const authorize = () => {
+  db.exec('SAVEPOINT ledger_authorize');
+  db.prepare('INSERT INTO ledger VALUES(?)').run('authorized');
+  db.exec('RELEASE SAVEPOINT ledger_authorize');
+  return true;
+ };
+ db.exec('BEGIN IMMEDIATE');
+ assert.equal(bundles.startTrial(trial(candidate, stable, authorize)), true);
+ db.exec('ROLLBACK');
+ assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ledger').get().n, 0);
+ assert.equal(bundles.select(selection('after-outer-rollback')).version.id, stable.id);
+ assert.equal(bundles.startTrial(trial(candidate, stable, authorize)), true);
+ db.exec('BEGIN IMMEDIATE');
+ assert.equal(bundles.acceptTrial(promotion(candidate, authorize)), true);
+ db.exec('ROLLBACK');
+ assert.equal(bundles.list().find(v => v.id === candidate.id).roles.includes('trial'), true);
+ db.exec("CREATE TRIGGER nested_fail BEFORE UPDATE ON rsi_version_pointers BEGIN SELECT RAISE(ABORT,'injected'); END");
+ assert.throws(() => bundles.acceptTrial(promotion(candidate, authorize)), /injected/);
+ assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ledger').get().n, 1);
+ db.exec('DROP TRIGGER nested_fail');
+ assert.equal(bundles.acceptTrial(promotion(candidate, authorize)), true);
+});

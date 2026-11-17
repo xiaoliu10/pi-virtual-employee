@@ -50,6 +50,12 @@ function normalize(m: VersionManifest): VersionManifest {
  return { family: m.family, kind: m.kind, entry: m.entry, files, ...(m.baselineId ? { baselineId: m.baselineId } : {}), contractHash: m.contractHash, environmentHash: m.environmentHash, scopeKey: m.scopeKey };
 }
 const digest = (m: VersionManifest): string => createHash("sha256").update(JSON.stringify(normalize(m))).digest("hex");
+// Failed bytes remain blocked even when a builder changes baseline or evidence metadata.
+const contentDigest = (m: VersionManifest): string => {
+ const normalized = normalize(m);
+ return createHash("sha256").update(JSON.stringify(normalized.files)).digest("hex");
+};
+let savepointSequence = 0;
 function safeDirectory(path: string, create = false): void {
  const absolute = resolve(path); const root = parse(absolute).root; let current = root;
  for (const part of absolute.slice(root.length).split("/").filter(Boolean)) {
@@ -71,9 +77,23 @@ export class VersionBundles {
    CREATE TABLE IF NOT EXISTS rsi_version_pins(run TEXT PRIMARY KEY,version TEXT NOT NULL,family TEXT NOT NULL,scope TEXT NOT NULL);`);
  }
  private atomic<T>(fn: () => T): T {
-  this.db.exec("BEGIN IMMEDIATE");
-  try { const result = fn(); this.db.exec("COMMIT"); return result; }
-  catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  const name = `rsi_versions_${++savepointSequence}`;
+  this.db.exec(`SAVEPOINT ${name}`);
+  try { const result = fn(); this.db.exec(`RELEASE SAVEPOINT ${name}`); return result; }
+  catch (error) {
+   this.db.exec(`ROLLBACK TO SAVEPOINT ${name}`);
+   this.db.exec(`RELEASE SAVEPOINT ${name}`);
+   throw error;
+  }
+ }
+ private contentQuarantined(manifest: VersionManifest): boolean {
+  const hash = contentDigest(manifest);
+  const rows = this.db.prepare("SELECT manifest FROM rsi_versions WHERE quarantined=1").all() as { manifest: string }[];
+  return rows.some(row => contentDigest(JSON.parse(row.manifest)) === hash);
+ }
+ private blocked(id: string): boolean {
+  const row = this.row(id);
+  return !row || !!row.quarantined || this.contentQuarantined(JSON.parse(row.manifest));
  }
  private row(id: string): Row | undefined { return this.db.prepare("SELECT * FROM rsi_versions WHERE id=?").get(id) as Row | undefined; }
  private pointer(family: string, scopeKey: string): Pointer | undefined { return this.db.prepare("SELECT * FROM rsi_version_pointers WHERE family=? AND scope=?").get(family, scopeKey) as Pointer | undefined; }
@@ -86,6 +106,7 @@ export class VersionBundles {
   const m = normalize(manifest); const id = digest(m); let created = false;
   try {
    return this.atomic(() => {
+    if (this.contentQuarantined(m)) fail();
     const old = this.row(id);
     if (old) { if (old.quarantined || !this.verify(id)) fail(); return this.get(id)!; }
     safeDirectory(this.root);
@@ -127,7 +148,7 @@ export class VersionBundles {
  }
  registerStable(id: string): boolean {
   return this.atomic(() => {
-   const v = this.get(id); if (!v || this.row(id)!.quarantined || !this.verify(id) || this.pointer(v.family, v.scopeKey)) return false;
+   const v = this.get(id); if (!v || this.blocked(id) || !this.verify(id) || this.pointer(v.family, v.scopeKey)) return false;
    this.db.prepare("INSERT INTO rsi_version_pointers(family,scope,stable) VALUES(?,?,?)").run(v.family, v.scopeKey, id); return true;
   });
  }
@@ -139,7 +160,7 @@ export class VersionBundles {
    const p = this.pointer(input.family, input.scopeKey);
    const trial = !pin && input.useTrial === true && p?.trial && !p.trial_used;
    const id = pin?.version ?? (trial ? p!.trial : p?.stable);
-   if (!id || !this.verify(id) || (!pin && this.row(id)!.quarantined)) return undefined;
+   if (!id || !this.verify(id) || (!pin && this.blocked(id))) return undefined;
    if (!pin) {
     const count = this.db.prepare("SELECT COUNT(*) AS n FROM rsi_version_pins").get() as { n: number };
     if (count.n >= 4096) throw new Error("version-pin-capacity-exhausted");
@@ -154,7 +175,7 @@ export class VersionBundles {
   return this.atomic(() => {
    const v = this.get(input.candidateId); if (!v) return false;
    const p = this.pointer(v.family, v.scopeKey); const baseline = this.get(input.expectedStableId);
-   if (!p || p.trial || p.stable !== input.expectedStableId || v.baselineId !== p.stable || !baseline || baseline.kind !== v.kind || baseline.environmentHash !== v.environmentHash || this.row(v.id)!.quarantined || this.row(p.stable)!.quarantined || !this.verify(v.id) || !this.verify(p.stable)) return false;
+   if (!p || p.trial || p.stable !== input.expectedStableId || v.baselineId !== p.stable || !baseline || baseline.kind !== v.kind || baseline.environmentHash !== v.environmentHash || this.blocked(v.id) || this.blocked(p.stable) || !this.verify(v.id) || !this.verify(p.stable)) return false;
    if (input.authorize() !== true) return false;
    const result = this.db.prepare("UPDATE rsi_version_pointers SET trial=?,trial_used=0 WHERE family=? AND scope=? AND stable=? AND trial IS NULL").run(v.id, v.family, v.scopeKey, input.expectedStableId);
    return result.changes === 1;
@@ -163,7 +184,7 @@ export class VersionBundles {
  acceptTrial(input: { family: string; scopeKey: string; versionId: string; authorize: () => boolean }): boolean {
   return this.atomic(() => {
    const p = this.pointer(input.family, input.scopeKey);
-   if (!p || p.trial !== input.versionId || this.row(input.versionId)?.quarantined || !this.verify(input.versionId) || !this.verify(p.stable)) return false;
+   if (!p || p.trial !== input.versionId || this.blocked(input.versionId) || !this.verify(input.versionId) || !this.verify(p.stable)) return false;
    if (input.authorize() !== true) return false;
    return this.db.prepare("UPDATE rsi_version_pointers SET previous=stable,stable=trial,trial=NULL,trial_used=0 WHERE family=? AND scope=? AND trial=? AND stable=?").run(input.family, input.scopeKey, input.versionId, p.stable).changes === 1;
   });
@@ -176,7 +197,7 @@ export class VersionBundles {
     this.db.prepare("UPDATE rsi_version_pointers SET trial=NULL,trial_used=0 WHERE family=? AND scope=?").run(input.family, input.scopeKey);
    } else if (p.stable === input.expectedVersionId) {
     if (p.trial) return { ok: false, reason: "resolve-trial-first" };
-    if (!p.previous || this.row(p.previous)?.quarantined || !this.verify(p.previous)) return { ok: false, reason: "no-verified-predecessor" };
+    if (!p.previous || this.blocked(p.previous) || !this.verify(p.previous)) return { ok: false, reason: "no-verified-predecessor" };
     this.db.prepare("UPDATE rsi_version_pointers SET stable=previous,previous=NULL WHERE family=? AND scope=?").run(input.family, input.scopeKey);
    } else return { ok: false, reason: "stale-version" };
    this.markQuarantined(input.expectedVersionId); return { ok: true };
@@ -199,7 +220,7 @@ export class VersionBundles {
   return rows.map(row => ({ row, v: this.get(row.id)! })).filter(({ v }) => (!input.family || v.family === input.family) && (!input.scopeKey || v.scopeKey === input.scopeKey)).slice(0, limit).map(({ row, v }) => {
    const p = this.pointer(v.family, v.scopeKey); const roles = [p?.stable === v.id ? "stable" : "", p?.trial === v.id ? "trial" : "", p?.previous === v.id ? "rollback" : ""].filter(Boolean);
    if (this.db.prepare("SELECT 1 FROM rsi_version_pins WHERE version=? LIMIT 1").get(v.id)) roles.push("pinned");
-   return { ...v, quarantined: !!row.quarantined, roles: roles.length ? roles : ["candidate"] };
+   return { ...v, quarantined: this.blocked(row.id), roles: roles.length ? roles : ["candidate"] };
   });
  }
  prune(limitPerFamily: number, keepIds: readonly string[] = []): { deletedIds: string[]; reason?: string } {
