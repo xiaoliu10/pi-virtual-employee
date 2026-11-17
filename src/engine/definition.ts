@@ -27,7 +27,6 @@ import type { PromptLab } from "../db/prompt-lab.js";
 import type { ProposalStore } from "./proposals.js";
 import type { InboundActor } from "../im/types.js";
 import { inferConversationOrigin } from "../db/history-store.js";
-import { buildSystemPrompt } from "./prompt.js";
 import { createKnowledgeTool } from "./tools/knowledge.js";
 import { createWorkerTaskDetailTool } from "./tools/worker-task.js";
 import { createSessionDetailTool } from "./tools/session-detail.js";
@@ -141,6 +140,7 @@ export interface ToolSetOptions {
 	parameterFiles?: import("./improvement/parameter-files.js").RunParameterFiles;
 	catalogPresentation?: ReturnType<typeof import("./improvement/catalog-adapter.js").createCatalogImprovementHook>;
 	processObservation?: ReturnType<typeof import("./improvement/process-observation-adapter.js").createProcessObservationHook>;
+	spreadsheetSummary?: ReturnType<typeof import("./improvement/spreadsheet-adapter.js").createSpreadsheetImprovementHook>;
 	improvementStatus?: () => unknown;
 	improvementRollback?: (issueId: string) => { ok: boolean; reason?: string };
 	/**
@@ -328,7 +328,7 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 			...guardAll("browser", createBrowserTools(options.browser, options.isVisionModel, options.screenshotDir, () => options.conversationId)),
 		);
 	if (options.browserEnabled && options.downloadsEnabled)
-		tools.push(...guardAll("browser", createDownloadTools(options.downloadService, options.browser, () => options.conversationId)));
+		tools.push(...guardAll("browser", createDownloadTools(options.downloadService, options.browser, () => options.conversationId, options.spreadsheetSummary, () => options.resolveActor(options.conversationId)?.senderId)));
 	if (options.documentsEnabled)
 		tools.push(...guardAll("documents", createDocumentTools(options.documents, options.conversationId, options.resolveFileSender, options.catalogPresentation)));
 	if (options.filesystemEnabled) tools.push(...guardAll("filesystem", createFilesystemTools(options.filesystem, options.conversationId)));

@@ -50,6 +50,8 @@ export function createDownloadTools(
 	browser: BrowserService,
 	/** 当前会话归属（ownerId，即 conversationId）：触发下载时操作该会话专属的浏览器 Page。 */
 	resolveOwnerId: () => string = () => "default",
+	spreadsheetSummary?: ReturnType<typeof import("../improvement/spreadsheet-adapter.js").createSpreadsheetImprovementHook>,
+	resolveActorId: () => string | undefined = () => undefined,
 ): AgentTool[] {
 	const listDownloads: AgentTool = {
 		name: "list_downloads",
@@ -198,7 +200,8 @@ export function createDownloadTools(
 				}
 
 				// no groupBy → per-numeric-column stats
-				const stats = numericColumnStats(sheet, sheetSummary);
+				const ownerId = resolveActorId();
+				const stats = (ownerId ? spreadsheetSummary?.summarize({ conversationId: resolveOwnerId(), ownerId, sheet, headers: sheetSummary.headers, baseline: () => numericColumnStats(sheet, sheetSummary) }) : undefined) ?? numericColumnStats(sheet, sheetSummary);
 				const lines = [
 					`工作表：${sheetName}（共 ${totalRows} 行）数值列统计：`,
 					"",
