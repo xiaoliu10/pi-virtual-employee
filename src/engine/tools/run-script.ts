@@ -27,12 +27,12 @@
  * path-mapping problems on top).
  */
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { bool, lit, obj, opt, str, union, map } from "@earendil-works/pi-schema";
 import type { ShellToolDeps } from "./shell.js";
 import type { RunContext } from "../run-lifecycle.js";
+import { defaultParameterFiles, type RunParameterFiles } from "../improvement/parameter-files.js";
 
 /** Where the parameter files live, relative to the app's user data dir. */
 export const PARAM_DIR = "script-params";
@@ -49,6 +49,8 @@ const PARAM_FLAG = "--params-file";
 export interface RunScriptDeps extends ShellToolDeps {
 	/** Absolute path of the profile's user-data directory (holds PARAM_DIR). */
 	userDataDir: string;
+	/** Profile singleton subscribed to ImprovementRunTracker; never replaces the executor observer. */
+	parameterFiles?: RunParameterFiles;
 	/**
 	 * Execute a command through the EXISTING run_command path so the role gate,
 	 * the executable allowlist, the audit trail and the session bookkeeping all
@@ -130,40 +132,38 @@ export function createRunScriptTool(deps: RunScriptDeps): AgentTool {
 				body = JSON.stringify(input.params ?? {}, null, 2);
 			}
 
-			// One directory per SCRIPT FILE so two same-named scripts in different
-			// folders never overwrite each other's parameters ("a/job.py" vs
-			// "b/job.py" share the stem "job"). The hash suffix distinguishes them;
-			// the readable stem stays so the directory is still easy to inspect.
-			const stem = paramDirName(script);
-			const dir = join(deps.userDataDir, PARAM_DIR, stem);
+			const parameterFiles = deps.parameterFiles ?? defaultParameterFiles(deps.userDataDir);
 			const runContext: RunContext = { runId: randomUUID(), scriptPath: script };
-			const file = join(dir, `${runContext.runId}.json`);
+			let file: string;
 			try {
-				mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-				// UTF-8 without BOM: Node and python both read it as UTF-8, and a BOM
-				// would make python's json.load fail on some versions.
-				// Retained through background completion. Parent retention must only
-				// prune terminal runs; tool-call identifiers never become paths.
-				writeFileSync(file, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
-			} catch (err) {
-				return refuse(`参数文件写入失败：${err instanceof Error ? err.message : String(err)}`);
+				file = parameterFiles.allocate(runContext.runId, paramDirName(script), body);
+			} catch {
+				return refuse("参数文件能力不可用：容量已满、路径不安全或需要核对遗留运行；未执行脚本。请核对运行状态后重试。");
 			}
 
 			const runtime = input.runtime ?? inferRuntime(ext);
 			// Quote the two PATHS (they may contain spaces) but never the data: the
 			// data is in the file, so nothing here needs escaping for content.
 			const command = buildCommand(runtime, script, file);
-			const result = await deps.runCommand({
-				command,
-				runContext,
-				workingDir: input.workingDir ? resolve(input.workingDir) : undefined,
-				background: input.background,
-				// Forward the turn's abort signal: without it an aborted turn could
-				// not cancel a synchronous run_script, while the same call through
-				// run_command WOULD cancel — a silent behavioural difference between
-				// two tools that share one executor.
-				signal,
-			});
+			let result: Awaited<ReturnType<RunScriptDeps["runCommand"]>>;
+			try {
+				result = await deps.runCommand({
+					command,
+					runContext,
+					workingDir: input.workingDir ? resolve(input.workingDir) : undefined,
+					background: input.background,
+					// Forward the turn's abort signal: without it an aborted turn could
+					// not cancel a synchronous run_script, while the same call through
+					// run_command WOULD cancel — a silent behavioural difference between
+					// two tools that share one executor.
+					signal,
+				});
+			} catch (error) {
+				// A thrown adapter may have launched a process; only terminal observation is safe.
+				parameterFiles.invocationReturned(runContext.runId, {});
+				throw error;
+			}
+			parameterFiles.invocationReturned(runContext.runId, { refused: result.isError === true });
 			const preamble =
 				`参数已写入 ${file}\n` +
 				`执行：${command}\n` +
