@@ -64,7 +64,7 @@ export class ScriptEfficiencyService {
     }
     if (dirty) this.store.save();
   }
-  async beginRun(input: { scriptPath: string; conversationId: string; runId: string }): Promise<{ finish: (result: { ok: boolean; durationMs: number }) => void } | undefined> {
+  async beginRun(input: { scriptPath: string; conversationId: string; runId: string }): Promise<{ finish: (result: { ok: boolean; durationMs: number; skipped?: boolean }) => void } | undefined> {
     if (!this.enabled()) return undefined; // Absolutely no filesystem operations before this gate.
     let snap: Snapshot;
     try { snap = this.snapshot(input.scriptPath); this.recover(); } catch { return undefined; }
@@ -76,7 +76,11 @@ export class ScriptEfficiencyService {
       finished = true;
       const count = (this.active.get(snap.path) ?? 1) - 1;
       if (count) this.active.set(snap.path, count); else this.active.delete(snap.path);
-      if (this.disposed) return;
+      // A refused command never spawned the script (executor gate refusal or a
+      // user abort that killed it): release the lease but record NOTHING — it is
+      // not natural-run evidence, so it must neither enqueue analysis nor arm
+      // the failure rollback. (Integration contract, parent wiring run_script.)
+      if (result.skipped) return;
       try {
         this.record(snap, result.ok ? 'run-ok' : 'run-failed', 'natural-run', [], result.durationMs);
         if (!result.ok) {

@@ -19,4 +19,15 @@ await cp(skillsSrc, skillsDest, { recursive: true }).catch(() => {
 	/* resources/skills optional */
 });
 
+// RSI analyzer (opt-in script-efficiency): plain python file, packaged under
+// dist-electron/resources and unpacked from the asar via asarUnpack so a
+// child python process can execute it.
+const rsiSrc = join(root, "resources", "script-efficiency");
+const rsiDest = join(root, "dist-electron", "resources", "script-efficiency");
+await rm(rsiDest, { recursive: true, force: true });
+await mkdir(rsiDest, { recursive: true });
+await cp(rsiSrc, rsiDest, { recursive: true }).catch(() => {
+	console.warn("[build-electron] resources/script-efficiency missing — RSI analyzer not packaged");
+});
+
 console.log("[build-electron] done → dist-electron/");

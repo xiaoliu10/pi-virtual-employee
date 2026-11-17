@@ -19,6 +19,7 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { arr, bool, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import type { ConfigStore } from "../../db/config-store.js";
+import type { ScriptEfficiencyService } from "../script-efficiency/service.js";
 import {
 	isExplicitConfirmation,
 	maskId,
@@ -34,6 +35,8 @@ export interface SettingsToolDeps {
 	/** Marks cached sessions stale so prompt-affecting changes apply next turn. */
 	onConfigChanged?: () => void;
 	conversationId: string;
+	/** Opt-in RSI service: rsi_status / rsi_rollback actions. Undefined = not wired. */
+	scriptEfficiency?: ScriptEfficiencyService;
 }
 
 /** Blocks that must go through their dedicated tools instead of raw writes. */
@@ -56,7 +59,7 @@ const MAX_VALUE_CHARS = 20_000;
 
 /** Root-block catalog for the list action (also the discovery surface for the model). */
 export const ROOT_CATALOG: Record<string, string> = {
-	rsi: "脚本自动优化（RSI）（rsi.scriptEfficiency.enabled，布尔，默认 false；开启后自动分析、验证并应用，验证失败保留旧版本，可回滚；关闭后停止新优化并丢弃未应用候选，不影响运行中任务）",
+	rsi: "脚本自动优化（RSI）（rsi.scriptEfficiency.enabled，布尔，默认 false；开启后对 .py 脚本自动分析、验证并应用「固定等待紧邻显式就绪守卫」这一类保守优化，验证失败保留旧版本，可回滚；关闭后停止新优化并丢弃未应用候选，不影响运行中任务。状态与回滚：manage_settings action=rsi_status 查看运行/版本状态，action=rsi_rollback id=<版本id> 恢复优化前基线（需管理员确认）；已应用候选在同一脚本之后一次自然失败运行时会自动回滚）",
 	model: "模型供应商与默认模型（suppliers/defaultSupplierId/defaultModelId；每个 supplier 条目内还有 per-model 覆盖：modelImage/modelContextWindow/modelMaxTokens/modelThinkingLevel（思考档位 off/minimal/low/medium/high/xhigh/max，推理模型配 high/xhigh；进度汇报与主回合都跟随它，不支持的档位自动降级、非推理模型配 off），按 modelId 键值写入，如 model.suppliers.0.modelMaxTokens = {\"模型ID\": 32768}（单次输出上限：输出与输入共享上下文窗口，网关报 ContextWindowExceeded 且要求的 output 很大时就把它调小；不配时先查网关 model-info 接口（litellm /model/info），查不到才回退默认 32768）；改动错误会导致员工失联）；model.sessionAffinity（布尔，默认 true）= 会话亲和：每个模型请求带会话标识 header，同一会话粘同一上游以提升网关 prompt 缓存命中，false 关闭）",
 	identity: "员工身份（name/role/duty/serviceHours）",
 	im: "IM 渠道（im.enabled/channels[].appId/appSecret 等）",
@@ -207,6 +210,7 @@ export function createManageSettingsTool(deps: SettingsToolDeps): AgentTool {
 			"action=list 列出全部可配置的根块；action=get 按 path 读单个值（如 general.longTaskProgressMin、kb.local.topK、browser.headless、filesystem.allowedDirs）；" +
 			"action=dump 按 path 列出一个块的全部配置项及当前值（密钥自动打码；不传 path 默认 dump 全部根块的键名概览）；" +
 			"action=set 按 path 写入 value（数值段访问数组元素，如 im.channels.0.enabled）。" +
+			"action=rsi_status 查看脚本自动优化（RSI）的运行与版本状态；action=rsi_rollback 按 id 把已应用的优化版本回滚为优化前基线（id 从 rsi_status 输出的 recent 里取）。" +
 			"run_command 同步命令超时用 capabilities.shell.timeoutSec（秒，默认 300，0=不限制）；后台命令时限用 capabilities.shell.backgroundTimeoutSec（默认 0=不限时）；单次轮询等待用 capabilities.shell.pollTimeoutSec（默认 30 秒，0=立即返回，等待结束不杀进程）；模型请求超时用 general.requestTimeoutMin（分钟）。" +
 			(fullAccess
 			? "自主提案后台挖掘：capabilities.autonomousMining.enabled（默认 false）与 capabilities.autonomousMining.intervalHours（默认 4，1-24 小时）；管理员单聊 set enabled=true 开启、false 关闭。"
@@ -218,10 +222,10 @@ export function createManageSettingsTool(deps: SettingsToolDeps): AgentTool {
 				? "注意修改 model 块（供应商/默认模型）有失联风险——配错将无法再通过对话恢复；切换前先核对该模型确在目标供应商 models 列表，核对无误且管理员已明确指示即可直接执行。"
 				: "注意修改 model 块（供应商/默认模型）有失联风险——配错将无法再通过对话恢复，请谨慎核对。"),
 		parameters: obj({
-			action: union([lit("list"), lit("get"), lit("dump"), lit("set")], {
+			action: union([lit("list"), lit("get"), lit("dump"), lit("set"), lit("rsi_status"), lit("rsi_rollback")], {
 				description: fullAccess
-					? "list=列出可配置块；get=读单个值；dump=按块列出全部配置项（敏感值自动打码）；set=写配置（完全访问开启，直接执行）"
-					: "list=列出可配置块；get=读单个值；dump=按块列出全部配置项（敏感值自动打码）；set=写配置（需确认）",
+					? "list=列出可配置块；get=读单个值；dump=按块列出全部配置项（敏感值自动打码）；set=写配置（完全访问开启，直接执行）；rsi_status=查看脚本自动优化状态；rsi_rollback=回滚已应用的优化版本（id 必填）"
+					: "list=列出可配置块；get=读单个值；dump=按块列出全部配置项（敏感值自动打码）；set=写配置（需确认）；rsi_status=查看脚本自动优化状态；rsi_rollback=回滚已应用的优化版本（id 必填，需确认）",
 			}),
 			path: opt(str({ description: "get/set 必填：点分路径，如 general.maxToolSteps、kb.local.topK、im.channels.0.enabled" })),
 			value: opt(
@@ -229,9 +233,31 @@ export function createManageSettingsTool(deps: SettingsToolDeps): AgentTool {
 					description: "仅 set 必填：新值（标量、数组或对象；数组整体替换）",
 				}),
 			),
+			id: opt(str({ description: "仅 rsi_rollback 必填：要回滚的版本 id（从 rsi_status 输出的 recent 里取）" })),
 		}, { open: true }),
 		async execute(_toolCallId, params) {
-			const { action } = params as { action: "list" | "get" | "dump" | "set"; path?: string; value?: unknown };
+			const { action } = params as { action: "list" | "get" | "dump" | "set" | "rsi_status" | "rsi_rollback"; path?: string; value?: unknown; id?: string };
+
+			if (action === "rsi_status" || action === "rsi_rollback") {
+				if (!deps.scriptEfficiency) return refuse("脚本自动优化服务未装配（本环境不支持）。");
+				if (action === "rsi_status") {
+					const gate = requireSingleChatActor(deps);
+					if ("content" in gate) return gate;
+					let text = JSON.stringify(deps.scriptEfficiency.status(), null, 1);
+					if (text.length > MAX_VALUE_CHARS) text = text.slice(0, MAX_VALUE_CHARS) + "…（已截断）";
+					return { content: [{ type: "text", text: `脚本自动优化（RSI）状态：\n${text}` }], details: { action } };
+				}
+				const gate = requireConfirmedAdmin(deps, {
+					needConfirmation: true,
+					confirmationHint: "回滚会把该脚本恢复为优化前的基线版本，请给出要回滚的版本 id，并在当前消息中包含「确认」。",
+				});
+				if ("content" in gate) return gate;
+				const id = ((params as { id?: string }).id ?? "").trim();
+				if (!id) return refuse("rsi_rollback 需要提供 id（从 rsi_status 输出的 recent 里取）。如需查看当前状态，用 action=rsi_status。");
+				const outcome = await deps.scriptEfficiency.rollback(id);
+				if (!outcome.ok) return refuse(`回滚未执行：${outcome.reason ?? "unknown"}。常见原因：版本不存在/未应用（version-not-applied）、脚本正被运行（active-run）、脚本已被改动（current-hash-mismatch）。`);
+				return { content: [{ type: "text", text: `已回滚版本 ${id}：脚本已恢复为优化前的基线版本。` }], details: { action, id } };
+			}
 
 			if (action === "list") {
 				const gate = requireSingleChatActor(deps);

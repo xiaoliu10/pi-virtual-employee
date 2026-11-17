@@ -63,6 +63,7 @@ import { DownloadStore } from "../src/downloads/download-store.js";
 import { DownloadService } from "../src/downloads/download-service.js";
 import { EmployeeEngine, type AuthLoginEventBridge } from "../src/engine/engine.js";
 import { disposeShellCommands, stopBackgroundProcesses } from "../src/engine/tools/shell.js";
+import { ScriptEfficiencyService } from "../src/engine/script-efficiency/service.js";
 import { replyHasReportLink } from "../src/engine/tools/reports.js";
 import { scheduledTimePrefix } from "../src/engine/tools/time.js";
 import { buildSystemPrompt, defaultCoreRules } from "../src/engine/prompt.js";
@@ -475,6 +476,21 @@ async function main(): Promise<void> {
 		: undefined;
 	const db = openDatabase(path.join(userData, "pi-employee.sqlite"), sqliteBinding);
 	const config = new ConfigStore(db);
+	// RSI script-efficiency (opt-in, rsi.scriptEfficiency.enabled default false):
+	// observes run_script natural runs and applies verified candidate rewrites.
+	// The analyzer is plain stdlib python — it must be executable from a child
+	// process, so in packaged builds it rides the asarUnpack dir (asar itself
+	// would hide the file from python). The service gates EVERYTHING behind the
+	// enabled() flag; when off it does no filesystem IO at all.
+	const scriptEfficiency = new ScriptEfficiencyService({
+		rootDir: path.join(userData, "script-efficiency"),
+		analyzerPath: app.isPackaged
+			? path.join(process.resourcesPath, "app.asar.unpacked", "dist-electron", "resources", "script-efficiency", "scan_python.py")
+			: path.join(__dirname, "resources", "script-efficiency", "scan_python.py"),
+		pythonCommand: process.platform === "win32" ? "python" : "python3",
+		enabled: () => config.all().rsi?.scriptEfficiency?.enabled === true,
+		subscribe: (listener) => config.subscribe(listener),
+	});
 	const history = new HistoryStore(db);
 	// CCL ledger (P1 WorkSession wiring): the engine commits work:<id> turns and
 	// assembles their context from it; the work service reads the recovery brief.
@@ -655,6 +671,8 @@ async function main(): Promise<void> {
 		proposalsDir,
 		// run_script writes its parameter files here (script-params/<stem>/params.json).
 		userDataDir: userData,
+		// Opt-in RSI service: run_script observation + manage_settings status/rollback.
+		scriptEfficiency,
 	}, {
 		timeoutMs: (initialCfg.general.requestTimeoutMin || 0) * 60_000,
 		kernel,
@@ -1692,6 +1710,9 @@ ${tailForProgress(decision.text)}`;
 		try {
 			acpServer?.closeAllConnections?.();
 			acpServer?.close();
+		} catch { /* best effort */ }
+		try {
+			void Promise.resolve(scriptEfficiency.dispose()).catch(() => {});
 		} catch { /* best effort */ }
 	});
 

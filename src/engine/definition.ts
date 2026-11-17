@@ -14,6 +14,7 @@ import type { ReportService } from "../reports/report-service.js";
 import type { DownloadService } from "../downloads/download-service.js";
 import type { SkillWriter } from "./skills/skill-writer.js";
 import type { ConfigStore } from "../db/config-store.js";
+import type { ScriptEfficiencyService } from "./script-efficiency/service.js";
 import type { WorkItemStore } from "../db/work-item-store.js";
 import { createWorkTools } from "./tools/work.js";
 import { stopBackgroundProcesses } from "./tools/shell.js";
@@ -135,6 +136,8 @@ export interface ToolSetOptions {
 	shellAuditLogPath?: string;
 	/** Profile user-data dir; `run_script` writes parameter files under it. */
 	userDataDir?: string;
+	/** Opt-in script-efficiency service (RSI): run_script observation + manage_settings status/rollback. Undefined = not wired (tests, unit contexts). */
+	scriptEfficiency?: ScriptEfficiencyService;
 	/**
 	 * Resolves the current turn's channel file-sender for a conversation (set by
 	 * the engine from the inbound context), or undefined when the channel can't
@@ -457,10 +460,15 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 		tools.push(createRunScriptTool({
 			...shellDeps,
 			userDataDir: options.userDataDir,
+			scriptEfficiency: options.scriptEfficiency,
 			runCommand: async (input) => {
 				const result = await executeCommand(shellDeps, input, input.signal);
 				const text = result.content.map((c) => c.text).join("\n");
-				return { text, isError: result.details?.refused === true };
+				// refused: the executor gate refused BEFORE spawning — run_script uses
+				// this to skip RSI observation (no natural-run evidence). status/code:
+				// the natural-run verdict (exit 0 vs failed/timed_out/killed).
+				const details = (result.details ?? {}) as { refused?: boolean; status?: string; code?: number | null };
+				return { text, isError: details.refused === true, refused: details.refused === true, status: details.status, code: details.code };
 			},
 		}));
 	}
@@ -471,6 +479,7 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 		resolveActor: options.resolveActor,
 		onConfigChanged: options.onConfigChanged,
 		conversationId: options.conversationId,
+		scriptEfficiency: options.scriptEfficiency,
 	}));
 	if (options.updates) {
 		tools.push(createManageUpdateTool({

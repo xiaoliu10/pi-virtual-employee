@@ -32,6 +32,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { bool, lit, obj, opt, str, union, map } from "@earendil-works/pi-schema";
 import type { ShellToolDeps } from "./shell.js";
+import type { ScriptEfficiencyService } from "../script-efficiency/service.js";
 
 /** Where the parameter files live, relative to the app's user data dir. */
 export const PARAM_DIR = "script-params";
@@ -54,8 +55,14 @@ export interface RunScriptDeps extends ShellToolDeps {
 	 * stay in one place — this tool must not become a second, weaker executor.
 	 */
 	runCommand: (input: { command: string; workingDir?: string; background?: boolean; signal?: AbortSignal }) => Promise<
-		{ text: string; isError?: boolean }
+		{ text: string; isError?: boolean; refused?: boolean; status?: string; code?: number | null }
 	>;
+	/**
+	 * Opt-in script-efficiency service (RSI). Undefined = feature absent/off:
+	 * beginRun still returns undefined on its own disabled gate, so wiring it
+	 * here is only about lifetime/ownership, not the enable decision.
+	 */
+	scriptEfficiency?: ScriptEfficiencyService;
 }
 
 export function createRunScriptTool(deps: RunScriptDeps): AgentTool {
@@ -149,16 +156,42 @@ export function createRunScriptTool(deps: RunScriptDeps): AgentTool {
 			// Quote the two PATHS (they may contain spaces) but never the data: the
 			// data is in the file, so nothing here needs escaping for content.
 			const command = buildCommand(runtime, script, file);
-			const result = await deps.runCommand({
-				command,
-				workingDir: input.workingDir ? resolve(input.workingDir) : undefined,
-				background: input.background,
-				// Forward the turn's abort signal: without it an aborted turn could
-				// not cancel a synchronous run_script, while the same call through
-				// run_command WOULD cancel — a silent behavioural difference between
-				// two tools that share one executor.
-				signal,
-			});
+			// RSI observation (opt-in service): a gate REFUSAL never spawned the
+			// script, so it is not natural-run evidence — finish(skipped) releases
+			// the lease without recording, enqueuing, or arming a rollback. A
+			// killed run (user abort) likewise yields no verdict; a timed-out or
+			// non-zero-exit sync run IS a natural failure and arms the rollback
+			// check. Background launches record launch-ok (their real outcome
+			// arrives later via poll and is not observed in this slice).
+			const rsiPending = deps.scriptEfficiency?.beginRun({ scriptPath: script, conversationId: deps.conversationId, runId: _toolCallId });
+			const rsiStartedAt = Date.now();
+			let result: { text: string; isError?: boolean; refused?: boolean; status?: string; code?: number | null };
+			try {
+				result = await deps.runCommand({
+					command,
+					workingDir: input.workingDir ? resolve(input.workingDir) : undefined,
+					background: input.background,
+					// Forward the turn's abort signal: without it an aborted turn could
+					// not cancel a synchronous run_script, while the same call through
+					// run_command WOULD cancel — a silent behavioural difference between
+					// two tools that share one executor.
+					signal,
+				});
+			} catch (err) {
+				const rsi = await rsiPending;
+				rsi?.finish({ ok: false, durationMs: Date.now() - rsiStartedAt, skipped: true });
+				throw err;
+			}
+			const rsi = await rsiPending;
+			if (rsi) {
+				const refused = result.refused === true;
+				const killed = result.status === "killed";
+				rsi.finish({
+					ok: !refused && !killed && result.status !== "failed" && result.status !== "timed_out" && !(result.status === "exited" && (result.code ?? 0) !== 0),
+					durationMs: Date.now() - rsiStartedAt,
+					skipped: refused || killed,
+				});
+			}
 			const preamble =
 				`参数已写入 ${file}\n` +
 				`执行：${command}\n` +

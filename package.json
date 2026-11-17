@@ -141,7 +141,8 @@
       "!node_modules/@earendil-works/pi-coding-agent/**"
     ],
     "asarUnpack": [
-      "node_modules/better-sqlite3/**/*"
+      "node_modules/better-sqlite3/**/*",
+      "dist-electron/resources/script-efficiency/**/*"
     ],
     "npmRebuild": false,
     "nodeGypRebuild": false,
