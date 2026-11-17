@@ -15,7 +15,7 @@
 | Python 分析器 | `resources/script-efficiency/scan_python.py` | stdlib-only CLI（`analyze`/`verify` 子命令，UTF-8 JSON stdin/stdout）。绝不 import/执行目标脚本；错误信息不回显源码 |
 | 生命周期服务 | `src/engine/script-efficiency/service.ts` (+`contracts.ts`/`store.ts`) | 观测自然运行、排队能力（单 worker）、代际（epoch）取消、应用前多重校验、原子替换、版本台账、回滚 |
 | 配置与订阅 | `src/db/config-store.ts` | `rsi.scriptEfficiency.enabled` 默认 false；`subscribe()` 在持久化后同步通知（关闭=同步代际递增+中止在途实验） |
-| 设置面 | `renderer/src/pages/SettingsPage.tsx`（通用页开关卡）+ `manage_settings` 工具 | 桌面设置页开关；IM 管理员 `rsi_status`/`rsi_rollback` 动作 |
+| 设置面 | `renderer/src/pages/SettingsPage.tsx`（通用页开关卡）+ `manage_settings` 工具 | 桌面设置页开关；**对话中修改**：管理员 IM 单聊 `manage_settings set rsi.scriptEfficiency.enabled true/false`（需「确认」，完全访问模式直接执行；保存即生效无需重启）；`rsi_status`/`rsi_rollback` 动作 |
 | 接线 | `src/engine/definition.ts`、`src/engine/tools/run-script.ts`、`src/engine/engine.ts`、`electron/main.ts` | 服务注入；`run_script` 观测；打包路径（asarUnpack）与 will-quit 释放 |
 
 ## 2. 安全模型（为什么这是保守的）

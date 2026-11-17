@@ -76,7 +76,7 @@
 			"path": "scripts/test-permissions.mjs",
 			"kind": "file",
 			"why": "守护权限模型的断言本身",
-			"sha256": "e97418a2225a9271aa32f30359bcbe754a8337e2062dea0949d8b5bb95374b05"
+			"sha256": "34f7c77bdffadc8418a24a048a193b886ab8b243d3f59d66d9f0a897e313d592"
 		},
 		{
 			"id": "test-immutable",

@@ -59,7 +59,7 @@ const MAX_VALUE_CHARS = 20_000;
 
 /** Root-block catalog for the list action (also the discovery surface for the model). */
 export const ROOT_CATALOG: Record<string, string> = {
-	rsi: "脚本自动优化（RSI）（rsi.scriptEfficiency.enabled，布尔，默认 false；开启后对 .py 脚本自动分析、验证并应用「固定等待紧邻显式就绪守卫」这一类保守优化，验证失败保留旧版本，可回滚；关闭后停止新优化并丢弃未应用候选，不影响运行中任务。状态与回滚：manage_settings action=rsi_status 查看运行/版本状态，action=rsi_rollback id=<版本id> 恢复优化前基线（需管理员确认）；已应用候选在同一脚本之后一次自然失败运行时会自动回滚）",
+	rsi: "脚本自动优化（RSI）（rsi.scriptEfficiency.enabled，布尔，默认 false；开启后对 .py 脚本自动分析、验证并应用「固定等待紧邻显式就绪守卫」这一类保守优化，验证失败保留旧版本，可回滚；关闭后停止新优化并丢弃未应用候选，不影响运行中任务。可在管理员 IM 单聊对话中直接修改：manage_settings set rsi.scriptEfficiency.enabled true/false（默认需「确认」，完全访问模式直接执行；保存即生效，无需重启）。状态与回滚：manage_settings action=rsi_status 查看运行/版本状态，action=rsi_rollback id=<版本id> 恢复优化前基线（需管理员确认）；已应用候选在同一脚本之后一次自然失败运行时会自动回滚）",
 	model: "模型供应商与默认模型（suppliers/defaultSupplierId/defaultModelId；每个 supplier 条目内还有 per-model 覆盖：modelImage/modelContextWindow/modelMaxTokens/modelThinkingLevel（思考档位 off/minimal/low/medium/high/xhigh/max，推理模型配 high/xhigh；进度汇报与主回合都跟随它，不支持的档位自动降级、非推理模型配 off），按 modelId 键值写入，如 model.suppliers.0.modelMaxTokens = {\"模型ID\": 32768}（单次输出上限：输出与输入共享上下文窗口，网关报 ContextWindowExceeded 且要求的 output 很大时就把它调小；不配时先查网关 model-info 接口（litellm /model/info），查不到才回退默认 32768）；改动错误会导致员工失联）；model.sessionAffinity（布尔，默认 true）= 会话亲和：每个模型请求带会话标识 header，同一会话粘同一上游以提升网关 prompt 缓存命中，false 关闭）",
 	identity: "员工身份（name/role/duty/serviceHours）",
 	im: "IM 渠道（im.enabled/channels[].appId/appSecret 等）",
@@ -211,6 +211,9 @@ export function createManageSettingsTool(deps: SettingsToolDeps): AgentTool {
 			"action=dump 按 path 列出一个块的全部配置项及当前值（密钥自动打码；不传 path 默认 dump 全部根块的键名概览）；" +
 			"action=set 按 path 写入 value（数值段访问数组元素，如 im.channels.0.enabled）。" +
 			"action=rsi_status 查看脚本自动优化（RSI）的运行与版本状态；action=rsi_rollback 按 id 把已应用的优化版本回滚为优化前基线（id 从 rsi_status 输出的 recent 里取）。" +
+			(fullAccess
+				? "脚本自动优化（RSI）可在对话中修改：rsi.scriptEfficiency.enabled（默认 false）；管理员单聊 set rsi.scriptEfficiency.enabled true 开启、false 关闭，管理员明确指示即可直接执行。开启后对 .py 脚本自动分析/验证/应用，验证失败保留旧版本可回滚；关闭即停新优化并丢弃未应用候选，不影响运行中任务。"
+				: "脚本自动优化（RSI）可在对话中修改：rsi.scriptEfficiency.enabled（默认 false）；管理员单聊确认 set rsi.scriptEfficiency.enabled true 开启、false 关闭。开启后对 .py 脚本自动分析/验证/应用，验证失败保留旧版本可回滚；关闭即停新优化并丢弃未应用候选，不影响运行中任务。") +
 			"run_command 同步命令超时用 capabilities.shell.timeoutSec（秒，默认 300，0=不限制）；后台命令时限用 capabilities.shell.backgroundTimeoutSec（默认 0=不限时）；单次轮询等待用 capabilities.shell.pollTimeoutSec（默认 30 秒，0=立即返回，等待结束不杀进程）；模型请求超时用 general.requestTimeoutMin（分钟）。" +
 			(fullAccess
 			? "自主提案后台挖掘：capabilities.autonomousMining.enabled（默认 false）与 capabilities.autonomousMining.intervalHours（默认 4，1-24 小时）；管理员单聊 set enabled=true 开启、false 关闭。"

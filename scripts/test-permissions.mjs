@@ -692,6 +692,7 @@ const SETTINGS_OFF_DESCRIPTION =
 	"action=dump 按 path 列出一个块的全部配置项及当前值（密钥自动打码；不传 path 默认 dump 全部根块的键名概览）；" +
 	"action=set 按 path 写入 value（数值段访问数组元素，如 im.channels.0.enabled）。" +
 	"action=rsi_status 查看脚本自动优化（RSI）的运行与版本状态；action=rsi_rollback 按 id 把已应用的优化版本回滚为优化前基线（id 从 rsi_status 输出的 recent 里取）。" +
+	"脚本自动优化（RSI）可在对话中修改：rsi.scriptEfficiency.enabled（默认 false）；管理员单聊确认 set rsi.scriptEfficiency.enabled true 开启、false 关闭。开启后对 .py 脚本自动分析/验证/应用，验证失败保留旧版本可回滚；关闭即停新优化并丢弃未应用候选，不影响运行中任务。" +
 	"run_command 同步命令超时用 capabilities.shell.timeoutSec（秒，默认 300，0=不限制）；后台命令时限用 capabilities.shell.backgroundTimeoutSec（默认 0=不限时）；单次轮询等待用 capabilities.shell.pollTimeoutSec（默认 30 秒，0=立即返回，等待结束不杀进程）；模型请求超时用 general.requestTimeoutMin（分钟）。" +
 	"自主提案后台挖掘：capabilities.autonomousMining.enabled（默认 false）与 capabilities.autonomousMining.intervalHours（默认 4，1-24 小时）；管理员单聊确认 set enabled=true 开启、false 关闭。manage_work_items action=mine 可随时按需扫描当前来源会话近 24 小时；提案需在来源会话「确认创建 <id/标题>」；任务等待人工时，管理员直接回复答复内容即可恢复（无需口令）。" +
 	`path 根块：${Object.keys(ROOT_CATALOG).join("、")}。` +

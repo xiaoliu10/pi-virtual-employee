@@ -12,7 +12,7 @@ after(() => rm(dir, { recursive: true, force: true }));
 const bundle = join(dir, "config.mjs");
 await build({
 	stdin: {
-		contents: 'export { ConfigStore, DEFAULTS } from "./src/db/config-store.ts"; export { ROOT_CATALOG } from "./src/engine/tools/settings.ts";',
+		contents: 'export { ConfigStore, DEFAULTS } from "./src/db/config-store.ts"; export { ROOT_CATALOG, createManageSettingsTool } from "./src/engine/tools/settings.ts";',
 		resolveDir: root,
 		loader: "ts",
 	},
@@ -22,7 +22,7 @@ await build({
 	format: "esm",
 	packages: "external",
 });
-const { ConfigStore, DEFAULTS, ROOT_CATALOG } = await import(pathToFileURL(bundle).href);
+const { ConfigStore, DEFAULTS, ROOT_CATALOG, createManageSettingsTool } = await import(pathToFileURL(bundle).href);
 
 function fixture(t) {
 	const db = new DatabaseSync(":memory:");
@@ -120,4 +120,85 @@ test("settings ROOT_CATALOG exposes the RSI opt-in and disable semantics", () =>
 	for (const text of ["脚本自动优化（RSI）", "rsi.scriptEfficiency.enabled", "默认 false", "自动分析、验证并应用", "验证失败保留旧版本", "可回滚", "停止新优化并丢弃未应用候选", "不影响运行中任务"]) {
 		assert.ok(ROOT_CATALOG.rsi.includes(text), text);
 	}
+});
+
+// Conversation changes use the existing single-chat administrator gate.
+
+const adminActor = (text) => ({ senderId: "admin-1", chatType: "single", channel: "dingtalk", text });
+
+function settingsFixture(t, actorText) {
+	const db = new DatabaseSync(":memory:");
+	db.exec("CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+	t.after(() => db.close());
+	const store = new ConfigStore(db);
+	store.replaceAll({ security: { adminStaffIds: ["admin-1"] } });
+	let notified = 0;
+	store.subscribe(() => { notified++; });
+	const tool = createManageSettingsTool({
+		config: store,
+		resolveActor: () => adminActor(actorText),
+		conversationId: "c-rsi",
+		onConfigChanged: () => {},
+	});
+	return { store, tool, notified: () => notified };
+}
+
+test("conversation set by confirmed admin flips the switch, persists and notifies subscribers", async (t) => {
+	const { store, tool, notified } = settingsFixture(t, "开启脚本自动优化，确认");
+	const res = await tool.execute("t1", { action: "set", path: "rsi.scriptEfficiency.enabled", value: true });
+	assert.doesNotMatch(res.content[0].text, /refused|拒绝/);
+	assert.equal(store.all().rsi.scriptEfficiency.enabled, true, "persisted value must be strictly true");
+	assert.ok(notified() >= 1, "set must notify subscribers synchronously (service epoch bump)");
+	assert.equal(res.details?.refused, undefined);
+	const readback = await tool.execute("read", { action: "get", path: "rsi.scriptEfficiency.enabled" });
+	assert.match(readback.content[0].text, /true/);
+	// And back off again through the same conversation surface.
+	await tool.execute("t2", { action: "set", path: "rsi.scriptEfficiency.enabled", value: false });
+	assert.equal(store.all().rsi.scriptEfficiency.enabled, false);
+});
+
+test("conversation set without the confirmation word is refused and keeps the config untouched", async (t) => {
+	const { store, tool } = settingsFixture(t, "帮我打开脚本自动优化");
+	const res = await tool.execute("t3", { action: "set", path: "rsi.scriptEfficiency.enabled", value: true });
+	assert.equal(res.details?.refused, true);
+	assert.equal(store.all().rsi.scriptEfficiency.enabled, false, "refusal must not write");
+});
+
+test("conversation set by a non-admin single chat is refused", async (t) => {
+	const db = new DatabaseSync(":memory:");
+	db.exec("CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+	t.after(() => db.close());
+	const store = new ConfigStore(db);
+	store.replaceAll({ security: { adminStaffIds: ["someone-else"] } });
+	const tool = createManageSettingsTool({
+		config: store,
+		resolveActor: () => ({ senderId: "random-guy", chatType: "single", channel: "dingtalk", text: "确认" }),
+		conversationId: "c-rsi",
+	});
+	const res = await tool.execute("t4", { action: "set", path: "rsi.scriptEfficiency.enabled", value: true });
+	assert.equal(res.details?.refused, true);
+	assert.equal(store.all().rsi.scriptEfficiency.enabled, false);
+});
+
+test("full-access admin changes RSI without a confirmation word", async (t) => {
+	const { store, tool } = settingsFixture(t, "开启脚本自动优化");
+	store.update({ security: { adminFullAccess: true } });
+	const res = await tool.execute("enable", { action: "set", path: "rsi.scriptEfficiency.enabled", value: true });
+	assert.equal(res.details?.refused, undefined);
+	assert.equal(store.all().rsi.scriptEfficiency.enabled, true);
+});
+
+test("group chat cannot change the profile RSI switch even for a confirmed admin", async (t) => {
+	const { store } = settingsFixture(t, "确认");
+	const tool = createManageSettingsTool({ config: store, conversationId: "group", resolveActor: () => ({ ...adminActor("确认"), chatType: "group" }) });
+	const res = await tool.execute("enable", { action: "set", path: "rsi.scriptEfficiency.enabled", value: true });
+	assert.equal(res.details?.refused, true);
+	assert.equal(store.all().rsi.scriptEfficiency.enabled, false);
+});
+
+test("conversation set with a non-true value normalizes to false (exact-true contract)", async (t) => {
+	const { store, tool } = settingsFixture(t, "开启脚本自动优化，确认");
+	const res = await tool.execute("t5", { action: "set", path: "rsi.scriptEfficiency.enabled", value: "yes" });
+	assert.doesNotMatch(res.content[0].text, /refused|拒绝/);
+	assert.equal(store.all().rsi.scriptEfficiency.enabled, false, "only exactly true may enable");
 });
