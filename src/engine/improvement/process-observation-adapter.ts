@@ -147,13 +147,11 @@ export function createProcessObservationHook(options: { coordinator: Improvement
    const coverage: Coverage = { cursor: 0, relevant: false, gap: false, overflow: false };
    let ended = false, completed = false, observed = false, invalid = false, generation = 0;
    let completion: object | undefined;
-   let deploymentIssue: string | undefined, protectedAfterCompletion = false;
    const finish = (outcome: BusinessVerdict["outcome"]) => {
     if (completed) return;
     completion ??= registration.evidence(pinned.lease.version.id, outcome);
     try {
      pinned.complete(completion); completed = true;
-     deploymentIssue = options.coordinator.status().find(item => item.versionId === pinned.lease.version.id)?.issueId;
     }
     catch { /* Keep the first verdict/pin; the coordinator retries durable settlement without replay. */ }
    };
@@ -175,11 +173,10 @@ export function createProcessObservationHook(options: { coordinator: Improvement
      let page = readLog(explicitOffset ?? (selectedPolicy === "unread" ? coverage.cursor : undefined));
      if (!oracle.verify(page, request)) {
       invalid = true;
-      if (completed && selectedPolicy === "unread" && !protectedAfterCompletion) {
-       // This run already settled. A later bad page protects the deployment without inventing another sample.
-       if (!deploymentIssue || !options.coordinator.rollback(deploymentIssue).ok) throw Error("observation-protective-rollback-failed");
-       protectedAfterCompletion = true;
-      } else if (!completed) finish("failed");
+      // New negative evidence is independent of a captured (possibly passing) completion.
+      // Protection persists before rollback and resolves directly by the selected version.
+      pinned.protectFailure();
+      if (!completed) finish("failed");
       const recoveryOffset = explicitOffset ?? coverage.cursor;
       page = oracle.page(recoveryOffset);
       if (!oracle.verify(page, recoveryOffset)) throw Error("observation-recovery-failed");
