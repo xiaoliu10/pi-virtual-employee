@@ -184,6 +184,7 @@ export class ImprovementCoordinator {
 		if (!reg) return undefined;
 		if (this.deps.db.prepare("SELECT 1 FROM rsi_business_verdicts WHERE run=?").get(input.runId)) throw Error("completed-run-id-reused");
 		this.reconcileAuthorization();
+		this.recoverSettlements(reg);
 		// Recover broken current artifacts before selection; existing pins are never reassigned.
 		const currentVersions = this.deps.versions.list({ family: input.family, scopeKey: reg.scopeKey, limit: 256 });
 		for (const version of currentVersions.filter(v => v.roles.includes("trial") || v.roles.includes("stable")).sort((a, b) => Number(b.roles.includes("trial")) - Number(a.roles.includes("trial")))) {
@@ -214,6 +215,17 @@ export class ImprovementCoordinator {
 			completed = true;
 			return verdict;
 		} };
+	}
+	private recoverSettlements(reg: Registration): void {
+		const pending = this.deps.db.prepare("SELECT b.run,b.version,b.contract,b.outcome,b.evidence FROM rsi_business_verdicts b JOIN rsi_version_pins p ON p.run=b.run WHERE p.family=? AND p.scope=? LIMIT 200").all(reg.contract.family, reg.scopeKey) as { run: string; version: string; contract: string; outcome: BusinessVerdict["outcome"]; evidence: string }[];
+		for (const row of pending) {
+			let verdict: BusinessVerdict;
+			try { verdict = { outcome: row.contract === reg.contractHash ? row.outcome : "unknown", evidenceRefs: JSON.parse(row.evidence) }; }
+			catch { verdict = { outcome: "unknown", evidenceRefs: [] }; }
+			const deployment = this.deployment(row.version);
+			if (deployment) this.settle(reg, deployment, verdict);
+			this.deps.versions.completeRun(row.run);
+		}
 	}
 	private settle(reg: Registration, d: Deployment, verdict: BusinessVerdict): void {
 		this.atomic(() => {

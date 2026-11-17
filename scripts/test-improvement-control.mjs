@@ -76,6 +76,12 @@ test('default disabled runs nothing and foreground work delays queued optimizati
   assert.equal(calls, 1); assert.equal(c.status().lastResult.outcome, 'completed');
 });
 
+test('live foreground probe prevents dispatch between polling ticks',async t=>{
+ const c=new ImprovementControl();t.after(()=>c.dispose());let busy=true,calls=0;
+ c.setForegroundProbe(()=>busy);c.setEnabled(true);c.enqueue({issueId:'probe',run:async()=>{calls++;}});
+ await flush();assert.equal(calls,0);busy=false;c.tick();await flush();assert.equal(calls,1);
+});
+
 test('disable clears queue and old permit remains invalid after re-enable', async t => {
   const c = new ImprovementControl(); t.after(() => c.dispose());
   const blocked = deferred(); let permit; let applied = 0; let queuedCalls = 0;
