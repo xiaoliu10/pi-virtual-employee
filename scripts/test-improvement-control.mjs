@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { DatabaseSync } from 'node:sqlite';
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const dir = await mkdtemp(join(root, 'node_modules/.improvement-control-'));
 after(() => rm(dir, { recursive: true, force: true }));
@@ -13,8 +14,36 @@ const { ImprovementControl } = await import(pathToFileURL(file).href);
 const trackerFile = join(dir, 'tracker.mjs');
 await build({ entryPoints: [join(root, 'src/engine/improvement/run-tracker.ts')], outfile: trackerFile, bundle: true, platform: 'node', format: 'esm' });
 const { ImprovementRunTracker } = await import(pathToFileURL(trackerFile).href);
+const budgetFile = join(dir, 'budget.mjs');
+await build({ entryPoints: [join(root, 'src/db/improvement-budget.ts')], outfile: budgetFile, bundle: true, platform: 'node', format: 'esm' });
+const { ImprovementBudgetStore } = await import(pathToFileURL(budgetFile).href);
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function deferred() { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; }
+
+test('restarting preserves charged budgets and corrupt checkpoints fail closed', async t => {
+  const db = new DatabaseSync(':memory:'); t.after(() => db.close());
+  const storage = new ImprovementBudgetStore(db);
+  const options = { storage, budget: { maxJobsPerDay: 1 } };
+  const first = new ImprovementControl(options);
+  first.setEnabled(true); first.enqueue({ issueId: 'one', run: async () => {} }); await flush();
+  const generation = first.status().generation; first.dispose();
+  const next = new ImprovementControl(options); t.after(() => next.dispose());
+  next.setEnabled(true); let calls = 0; next.enqueue({ issueId: 'two', run: async () => { calls++; } }); await flush();
+  assert.equal(calls, 0); assert.equal(next.status().jobsInWindow, 1);
+  assert.ok(next.status().generation > generation);
+  next.dispose();
+  db.prepare('UPDATE improvement_control SET state=?').run('invalid JSON');
+  const broken = new ImprovementControl(options); t.after(() => broken.dispose());
+  broken.setEnabled(true); assert.equal(broken.status().enabled, false); assert.equal(broken.status().storageFailed, true);
+});
+
+test('failed budget persistence blocks producer before any model or execution call', async t => {
+  let fail = false;
+  const c = new ImprovementControl({ storage: { load() {}, save() { if (fail) throw Error('disk'); } } });
+  t.after(() => c.dispose()); c.setEnabled(true); fail = true; let calls = 0;
+  c.enqueue({ issueId: 'one', run: async () => { calls++; } }); await flush();
+  assert.equal(calls, 0); assert.equal(c.status().enabled, false); assert.equal(c.status().storageFailed, true);
+});
 
 test('memory leases survive opt-out and expose active runs when tracking is later enabled', () => {
   let active = -1;

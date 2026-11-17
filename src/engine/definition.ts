@@ -189,6 +189,8 @@ export interface ToolSetOptions {
 	runEvalTurn?: (input: string, variantText: string) => Promise<string>;
 	/** Assembles the system prompt as it would be with a candidate rules text. */
 	buildPromptWithRules?: (rules: string) => string;
+	/** Fingerprint of the evaluator model, configuration revision and engine contract. */
+	evaluationContext?: () => string;
 	/** MCP external tools: enabled flag from capabilities.mcp, tools from the
 	 * connector manager's cache (empty until its first refresh lands). */
 	mcp?: { enabled: boolean; tools: AgentTool<any>[] };
@@ -513,6 +515,7 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 			onConfigChanged: options.onConfigChanged,
 			runTurn: options.runEvalTurn,
 			buildPrompt: options.buildPromptWithRules,
+			evaluationContext: options.evaluationContext,
 		}));
 	}
 	// Instrument LAST so the wrapper sits outside every other wrapper (including

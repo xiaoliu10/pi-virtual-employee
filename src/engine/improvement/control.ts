@@ -25,6 +25,16 @@ export interface ControlledJob {
 	run(permit: ImprovementPermit): Promise<void>;
 }
 interface Attempt { count: number; resetAt: number }
+export interface ImprovementControlState {
+	version: 1;
+	generation: number;
+	daily: { count: number; resetAt: number };
+	attempts: Array<[string, Attempt]>;
+}
+export interface ImprovementBudgetStorage {
+	load(): ImprovementControlState | undefined;
+	save(state: ImprovementControlState): void;
+}
 interface JobResult { issueId: string; outcome: "completed" | "cancelled" | "failed" | "timed-out" }
 
 /** Single-worker authorization and resource control. Persistence belongs to the ledger. */
@@ -38,11 +48,14 @@ export class ImprovementControl {
 	private daily = { count: 0, resetAt: 0 };
 	private busy = false;
 	private lastResult?: JobResult;
+	private restored = false;
+	private storageFailed = false;
 	private budget: Readonly<ImprovementBudget>;
 	constructor(private readonly options: {
 		budget?: Partial<ImprovementBudget>;
 		now?: () => number;
 		onResult?: (result: JobResult) => void;
+		storage?: ImprovementBudgetStorage;
 	} = {}) {
 		this.budget = Object.freeze({ ...DEFAULT_IMPROVEMENT_BUDGET, ...options.budget });
 		for (const value of Object.values(this.budget)) {
@@ -52,12 +65,26 @@ export class ImprovementControl {
 	private now(): number { return (this.options.now ?? Date.now)(); }
 	setEnabled(value: boolean): void {
 		if (this.disposed || value === this.enabled) return;
+		if (value && !this.restored) {
+			try {
+				const saved = this.options.storage?.load();
+				if (saved) { this.generation = saved.generation; this.daily = { ...saved.daily }; this.attempts = new Map(saved.attempts.map(([key, state]) => [key, { ...state }])); }
+				this.restored = true;
+			} catch { this.storageFailed = true; return; }
+		}
 		this.enabled = value === true;
 		this.generation++;
 		this.queue = [];
 		this.active?.controller.abort();
-		// Re-enabling does not reset cost/cooldown budgets.
+		// Store generation before enabling work; disable invalidates even if storage fails.
+		if (!this.persist()) this.enabled = false;
 		this.kick();
+	}
+	private persist(): boolean {
+		try {
+			this.options.storage?.save({ version: 1, generation: this.generation, daily: { ...this.daily }, attempts: [...this.attempts].map(([key, state]) => [key, { ...state }]) });
+			this.storageFailed = false; return true;
+		} catch { this.storageFailed = true; this.enabled = false; this.queue = []; this.active?.controller.abort(); return false; }
 	}
 	setForegroundBusy(value: boolean): void { this.busy = value; if (!value) this.kick(); }
 	enqueue(job: ControlledJob): { accepted: boolean; reason?: string } {
@@ -74,7 +101,7 @@ export class ImprovementControl {
 	status() {
 		return { enabled: this.enabled && !this.disposed, generation: this.generation,
 			running: !!this.active, queued: this.queue.length, foregroundBusy: this.busy,
-			jobsInWindow: this.daily.count, lastResult: this.lastResult ? { ...this.lastResult } : undefined };
+			jobsInWindow: this.daily.count, storageFailed: this.storageFailed, lastResult: this.lastResult ? { ...this.lastResult } : undefined };
 	}
 	/** Explicit idle/event tick; callers own the recovery timer. */
 	tick(): void { this.kick(); }
@@ -92,6 +119,8 @@ export class ImprovementControl {
 		attempt.count++;
 		this.attempts.set(job.issueId, attempt);
 		this.daily.count++;
+		// Charge before dispatch. A restart cannot erase attempts already spent.
+		if (!this.persist()) return;
 		const controller = new AbortController();
 		const id = randomUUID(), generation = this.generation;
 		this.active = { issueId: job.issueId, controller, id };

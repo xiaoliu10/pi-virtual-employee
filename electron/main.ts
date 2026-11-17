@@ -55,6 +55,7 @@ import { buildSkillReviewPrompt, isNoNewSkillReply } from "../src/engine/skills/
 import { TelemetryStore } from "../src/db/telemetry-store.js";
 import { ProposalStore } from "../src/engine/proposals.js";
 import { PromptLab } from "../src/db/prompt-lab.js";
+import { ImprovementBudgetStore } from "../src/db/improvement-budget.js";
 import { ImprovementControl } from "../src/engine/improvement/control.js";
 import { ImprovementRunTracker } from "../src/engine/improvement/run-tracker.js";
 import { DocumentService } from "../src/documents/document-service.js";
@@ -477,7 +478,7 @@ async function main(): Promise<void> {
 		: undefined;
 	const db = openDatabase(path.join(userData, "pi-employee.sqlite"), sqliteBinding);
 	const config = new ConfigStore(db);
-	const improvementControl = new ImprovementControl();
+	const improvementControl = new ImprovementControl({ storage: new ImprovementBudgetStore(db) });
 	const improvementRuns = new ImprovementRunTracker(count => improvementControl.setForegroundBusy(count > 0));
 	const unsubscribeImprovementConfig = config.subscribe(cfg => improvementControl.setEnabled(cfg.rsi.enabled));
 	const history = new HistoryStore(db);

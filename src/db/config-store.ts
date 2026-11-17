@@ -1225,6 +1225,8 @@ export function normalizeRsi(value: unknown): AppConfig["rsi"] {
 
 export class ConfigStore {
 	private readonly listeners = new Set<(config: AppConfig) => void>();
+	private changeRevision = 0;
+	get revision(): number { return this.changeRevision; }
 	constructor(private readonly db: DB) {}
 
 	/** Synchronous explicit-write notifications; normalization reads never notify. */
@@ -1234,6 +1236,7 @@ export class ConfigStore {
 	}
 
 	private notify(config: AppConfig): void {
+		this.changeRevision++;
 		for (const listener of [...this.listeners]) {
 			try { listener(structuredClone(config)); }
 			catch { console.warn("[config] change listener failed"); }
