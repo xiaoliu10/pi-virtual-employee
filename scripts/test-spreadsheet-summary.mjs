@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -16,7 +16,7 @@ process.on("exit", () => {
 });
 await build({
 	stdin: {
-		contents: `export { createDownloadTools } from "./src/engine/tools/downloads.ts";
+		contents: `export { createDownloadTools, numericColumnStats } from "./src/engine/tools/downloads.ts";
 			export { DownloadService } from "./src/downloads/download-service.ts";`,
 		resolveDir: root,
 		loader: "ts",
@@ -27,8 +27,13 @@ await build({
 	format: "esm",
 	packages: "external",
 	logLevel: "silent",
+	plugins: [{ name: "expose-summary-for-contract-test", setup(builder) {
+		builder.onLoad({ filter: /downloads[.]ts$/ }, args => ({
+			contents: readFileSync(args.path, "utf8") + "\nexport { numericColumnStats };", loader: "ts", resolveDir: dirname(args.path),
+		}));
+	} }],
 });
-const { createDownloadTools, DownloadService } = await import(pathToFileURL(join(bundleDir, "tools.mjs")).href);
+const { createDownloadTools, DownloadService, numericColumnStats } = await import(pathToFileURL(join(bundleDir, "tools.mjs")).href);
 const managed = join(work, "downloads");
 const allowed = join(work, "allowed");
 mkdirSync(managed);
@@ -125,6 +130,14 @@ for (const [name, path] of [["A1", ordinary], ["C4", shifted]]) {
 		assert.match(text(result), /数值个数=6/);
 	});
 }
+
+test("shifted nullish headers retain absolute column fallback across the baseline seam", () => {
+	const sheet = { "!ref": "C3:C4", C4: { t: "n", v: 5 } };
+	for (const headers of [[null], []]) {
+		assert.deepEqual(numericColumnStats(sheet, { headers, totalRows: 2 }),
+			[{ name: "列2", sum: 5, avg: 5, min: 5, max: 5, count: 1 }]);
+	}
+});
 
 test("inspect_spreadsheet group/aggregate column offsets follow C4 !ref and header lookup remains case insensitive", async () => {
 	const result = await call({ path: shifted, groupBy: " group ", aggColumn: " amount ", aggFunc: "avg" });

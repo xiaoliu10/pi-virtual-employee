@@ -440,7 +440,7 @@ function numericColumnStats(sheet: { [addr: string]: unknown }, summary: { heade
 			max = Math.max(max, n);
 		}
 		if (count > 0) {
-			out.push({ name: summary.headers[c - firstCol] ?? `列${c - firstCol}`, sum, avg: sum / count, min, max, count });
+			out.push({ name: summary.headers[c - firstCol] ?? `列${c}`, sum, avg: sum / count, min, max, count });
 		}
 	}
 	return out;
