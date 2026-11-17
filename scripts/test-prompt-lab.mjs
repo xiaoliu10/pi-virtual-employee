@@ -87,7 +87,7 @@ function harness(t, { rules = "基础规则文本：事实先查知识库，不�
 		runTurn: runner.runTurn,
 		buildPrompt,
 	});
-	return { config, lab, tool, runner, setReplies: (r) => { replies = [...r]; } };
+	return { db, config, lab, tool, runner, setReplies: (r) => { replies = [...r]; } };
 }
 
 test("seeding gives a fresh deployment a real evaluation set of red lines", (t) => {
@@ -174,7 +174,9 @@ test("run scores the live baseline; apply writes history, rollback restores it e
 	// Seed count reflects the generic red-line set.
 	assert.equal(res.details.total, 5);
 
-	res = await tool.execute("a1", { action: "apply", text: "新规则：先查知识库，且不确定就问。", reason: "补上追问口径" });
+	lab.addCase({ name: "追问", kind: "prompt_includes", value: "不确定就问" });
+	const evaluated = await tool.execute("eval", { action: "run", text: "新规则：先查知识库，且不确定就问。" });
+	res = await tool.execute("a1", { action: "apply", variantId: evaluated.details.variantId, reason: "补上追问口径" });
 	assert.equal(res.details.ok, true);
 	assert.equal(config.all().prompt.rules, "新规则：先查知识库，且不确定就问。", "the config actually changed");
 
@@ -195,8 +197,13 @@ test("run scores the live baseline; apply writes history, rollback restores it e
 test("rollback only undoes the most recent change, and rejected candidates cannot be applied", async (t) => {
 	const { config, lab, tool, setReplies } = harness(t, { rules: "v0" });
 	lab.seedCases();
-	await tool.execute("a1", { action: "apply", text: "v1", reason: "第一步" });
-	await tool.execute("a2", { action: "apply", text: "v2", reason: "第二步" });
+	lab.addCase({ name: "v1", kind: "prompt_includes", value: "v1" });
+	const first = await tool.execute("e1", { action: "run", text: "v1" });
+	await tool.execute("a1", { action: "apply", variantId: first.details.variantId, reason: "第一步" });
+	lab.setCaseEnabled("v1", false);
+	lab.addCase({ name: "v2", kind: "prompt_includes", value: "v2" });
+	const second = await tool.execute("e2", { action: "run", text: "v2" });
+	await tool.execute("a2", { action: "apply", variantId: second.details.variantId, reason: "第二步" });
 	const history = await tool.execute("h1", { action: "history" });
 	const older = history.content[0].text.match(/id=([0-9a-f-]+)/g).pop().replace("id=", "");
 	const old = await tool.execute("rb-old", { action: "rollback", id: older });

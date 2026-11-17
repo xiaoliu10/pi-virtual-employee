@@ -21,8 +21,8 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { bool, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
 import type { ConfigStore } from "../../db/config-store.js";
-import type { CaseKind, PromptLab, VariantScore } from "../../db/prompt-lab.js";
-import { isAdmin } from "../../security/permissions.js";
+import type { CaseKind, EvalRunner, PromptLab, VariantScore } from "../../db/prompt-lab.js";
+import { effectiveActorRole, ROLE_RANK } from "../../security/permissions.js";
 import { refuse, requireConfirmedAdmin, requireSingleChatActor, type ActorContext } from "./admin.js";
 
 export interface PromptLabDeps {
@@ -35,6 +35,7 @@ export interface PromptLabDeps {
 	runTurn: (input: string, variantText: string) => Promise<string>;
 	/** Assembles the system prompt as it would be with a candidate applied. */
 	buildPrompt: (variantText: string) => string;
+	evaluationContext?: () => string;
 }
 
 /** Human-readable score report. Kept pure so it can be asserted on in tests. */
@@ -56,6 +57,8 @@ export function formatScore(score: VariantScore, label: string): string {
 const CASE_KINDS = ["prompt_includes", "prompt_excludes", "reply_matches", "reply_excludes"] as const;
 
 export function createPromptLabTool(deps: PromptLabDeps): AgentTool {
+	const runner: EvalRunner = { runTurn: deps.runTurn, buildPrompt: deps.buildPrompt,
+		currentRules: () => deps.config.all().prompt.rules ?? "", evaluationContext: deps.evaluationContext };
 	return {
 		name: "prompt_lab",
 		label: "提示词实验室",
@@ -85,7 +88,7 @@ export function createPromptLabTool(deps: PromptLabDeps): AgentTool {
 			critical: opt(bool({ description: "是否关键用例（失败即一票否决），默认 false" })),
 			notes: opt(str({ description: "用例备注：为什么它重要" })),
 			id: opt(str({ description: "action=cases sub=enable/disable、以及 rollback 的目标 id（或用例名）" })),
-			text: opt(str({ description: "action=run/apply：候选规则文本（完整的 prompt.rules 正文）" })),
+			text: opt(str({ description: "action=run：候选规则文本（完整的 prompt.rules 正文）" })),
 			rationale: opt(str({ description: "action=run：这次候选想解决什么（会存档）" })),
 			reason: opt(str({ description: "action=apply：变更理由（会写入历史）" })),
 			variantId: opt(str({ description: "action=apply：要生效的候选 id" })),
@@ -111,7 +114,7 @@ export function createPromptLabTool(deps: PromptLabDeps): AgentTool {
 			if (p.action === "cases" || p.action === "history") {
 				const gate = requireSingleChatActor(deps);
 				if ("content" in gate) return gate;
-				if (!isAdmin(deps.config, gate.actor.senderId)) return refuse("你不是本系统的管理员，无权查看评测配置。");
+				if (ROLE_RANK[effectiveActorRole(deps.config, gate.actor)] < ROLE_RANK.admin) return refuse("你不是本系统的管理员，无权查看评测配置。");
 
 				if (p.action === "history") {
 					const rows = deps.lab.history(10);
@@ -190,15 +193,11 @@ export function createPromptLabTool(deps: PromptLabDeps): AgentTool {
 			if (p.action === "run") {
 				const gate = requireSingleChatActor(deps);
 				if ("content" in gate) return gate;
-				if (!isAdmin(deps.config, gate.actor.senderId)) return refuse("你不是本系统的管理员，无权运行评测。");
+				if (ROLE_RANK[effectiveActorRole(deps.config, gate.actor)] < ROLE_RANK.admin) return refuse("你不是本系统的管理员，无权运行评测。");
 
 				const currentText = deps.config.all().prompt.rules ?? "";
-				const baselineScore = await deps.lab.score(currentText, {
-					runTurn: deps.runTurn,
-					buildPrompt: deps.buildPrompt,
-					currentRules: () => currentText,
-				});
 				if (!p.text?.trim()) {
+					const baselineScore = await deps.lab.score(currentText, runner);
 					return {
 						content: [{
 							type: "text",
@@ -212,14 +211,8 @@ export function createPromptLabTool(deps: PromptLabDeps): AgentTool {
 						details: { ok: true, score: baselineScore.score, passed: baselineScore.passed, total: baselineScore.total, baseline: true },
 					};
 				}
-				const candidate = await deps.lab.score(p.text, {
-					runTurn: deps.runTurn,
-					buildPrompt: deps.buildPrompt,
-					currentRules: () => currentText,
-					// eslint-disable-next-line @typescript-eslint/no-unused-vars
-				}, baselineScore.score);
+				const { variant, score: candidate } = await deps.lab.evaluateVariant({ text: p.text, rationale: p.rationale }, runner);
 				const disabledCritical = deps.lab.disabledCriticalCases();
-				const variant = deps.lab.recordVariant({ text: p.text, rationale: p.rationale, score: candidate });
 				return {
 					content: [{
 						type: "text",
@@ -252,28 +245,13 @@ export function createPromptLabTool(deps: PromptLabDeps): AgentTool {
 			if ("content" in gate) return gate;
 
 			if (p.action === "apply") {
-				const variant = p.variantId ? deps.lab.getVariant(p.variantId) : undefined;
-				if (p.variantId && !variant) return refuse(`未找到候选 ${p.variantId}。请先 action=run 打分。`);
-				const text = (variant?.text ?? p.text ?? "").trim();
-				if (!text) return refuse("缺少内容：apply 需要候选规则全文（text），或指定已打分的候选（variantId）。");
-				const target = text;
-				if (variant && variant.status === "rejected") {
-					return refuse(`候选 ${variant.id} 已被判为不采纳（关键用例失败或未超过基线），不能 apply。请修正后重新 run。`);
-				}
-				const existing = deps.config.all().prompt.rules ?? "";
-				const record = deps.lab.apply({
-					variantId: variant?.id,
-					text: target,
-					reason: p.reason ?? "（未记录理由）",
-					previousText: existing,
-					newText: target,
-					scoreBefore: variant ? variant.score ?? undefined : undefined,
-					scoreAfter: variant ? variant.score ?? undefined : undefined,
-					write: (t) => {
-						deps.config.update({ prompt: { rules: t } });
-						deps.onConfigChanged();
-					},
-				});
+				if (!p.variantId) return refuse("apply 必须指定已评测的 variantId，请先 action=run。");
+				let record;
+				try {
+					record = deps.lab.apply({ variantId: p.variantId, reason: p.reason ?? "（未记录理由）", runner,
+						write: (t) => { deps.config.update({ prompt: { rules: t } }); } });
+				} catch (err) { return refuse(err instanceof Error ? err.message : String(err)); }
+				deps.onConfigChanged();
 				return {
 					content: [{
 						type: "text",
@@ -282,7 +260,7 @@ export function createPromptLabTool(deps: PromptLabDeps): AgentTool {
 							`\n不满意可以回滚：action=rollback id=${record.id}（只能回滚最近一次）。` +
 							`\n注意：安全红线、数据真实性、权限身份这几段是代码里常驻的，不在这份可编辑文本内，回滚也不影响它们。`,
 					}],
-					details: { ok: true, historyId: record.id, variantId: variant?.id ?? null },
+					details: { ok: true, historyId: record.id, variantId: p.variantId },
 				};
 			}
 
@@ -292,8 +270,8 @@ export function createPromptLabTool(deps: PromptLabDeps): AgentTool {
 				try {
 					const done = deps.lab.rollback(id, (t) => {
 						deps.config.update({ prompt: { rules: t } });
-						deps.onConfigChanged();
-					});
+					}, runner.currentRules);
+					deps.onConfigChanged();
 					if (!done) return refuse(`未找到历史记录 ${id}。`);
 					return {
 						content: [{ type: "text", text: `✅ 已回滚到变更前的准则（记录 id=${done.id}）。` }],
