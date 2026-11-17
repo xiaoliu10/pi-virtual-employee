@@ -171,6 +171,13 @@ export class ImprovementCoordinator {
 		if (!reg) return undefined;
 		if (this.deps.db.prepare("SELECT 1 FROM rsi_business_verdicts WHERE run=?").get(input.runId)) throw Error("completed-run-id-reused");
 		this.reconcileAuthorization();
+		// Recover broken current artifacts before selection; existing pins are never reassigned.
+		const currentVersions = this.deps.versions.list({ family: input.family, scopeKey: reg.scopeKey, limit: 256 });
+		for (const version of currentVersions.filter(v => v.roles.includes("trial") || v.roles.includes("stable")).sort((a, b) => Number(b.roles.includes("trial")) - Number(a.roles.includes("trial")))) {
+			if (!version.quarantined && this.deps.versions.verify(version.id)) continue;
+			const deployment = this.deployment(version.id);
+			if (!deployment || !this.rollback(deployment.issue).ok) return undefined;
+		}
 		const lease = this.deps.versions.select({ family: input.family, scopeKey: reg.scopeKey, runId: input.runId,
 			useTrial: this.deps.enabled() && this.deps.control.status().enabled });
 		if (!lease) return undefined;

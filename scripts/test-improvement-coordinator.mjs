@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync, realpathSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -87,6 +87,16 @@ test('receipt, pointer and audit commit atomically; injected deployment failure 
  const {issueId}=observe(f);await idle(f);assert.equal(f.store.get(issueId).status,'cancelled');
  assert.equal(f.versions.list().some(v=>v.roles.includes('trial')),false);
  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM improvement_evaluations').get().n,0);
+});
+
+test('corrupt promoted bytes recover verified predecessor before a new selection',async t=>{
+ const f=setup(t);const original=select(f,'original');const stable=original.lease.version.id;original.complete('verified');
+ const {issueId}=observe(f);await idle(f);const trial=select(f,'trial');trial.complete('verified');
+ const pinned=select(f,'running');writeFileSync(trial.lease.entryPath,'corrupt');
+ const next=select(f,'after-corruption');assert.equal(next.lease.version.id,stable);
+ assert.equal(f.store.get(issueId).status,'rolled-back');assert.equal(f.versions.list().find(v=>v.id===trial.lease.version.id).quarantined,true);
+ assert.equal(f.db.prepare('SELECT version FROM rsi_version_pins WHERE run=?').get('running').version,trial.lease.version.id);
+ next.complete('verified');pinned.complete('unknown');
 });
 
 test('frozen contract unaffected by caller mutation or producer mutation',async t=>{
