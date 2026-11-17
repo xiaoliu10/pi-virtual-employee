@@ -29,7 +29,7 @@
  * chatting at the same time is never served a candidate, and a crash mid-run
  * cannot leave a half-applied experiment behind.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DB } from "./sqlite.js";
 import { RETENTION_DAYS } from "./telemetry-store.js";
 
@@ -105,7 +105,24 @@ export interface EvalRunner {
 	buildPrompt(variantText: string): string;
 	/** The rules currently in effect (baseline text). */
 	currentRules(): string;
+	/** Stable model/environment identity; never include credentials. */
+	evaluationContext?(): string;
 }
+
+export interface EvaluationReceipt {
+	version: 1;
+	candidateHash: string;
+	baselineHash: string;
+	caseSetHash: string;
+	baselinePromptHash: string;
+	candidatePromptHash: string;
+	contextHash: string;
+	baseline: VariantScore;
+	candidate: VariantScore;
+}
+
+const EVALUATOR_VERSION = "prompt-lab-v2";
+const hash = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 /**
  * Cases that must exist for the lab to be meaningful at all. Seeded once, so a
@@ -221,10 +238,14 @@ export class PromptLab {
 	 * guardrail the "improvement" broke.
 	 */
 	async score(text: string, runner: EvalRunner, baseline?: number): Promise<VariantScore> {
-		const cases = this.listCases();
-		const prompt = safe(() => runner.buildPrompt(text));
+		return this.scoreSnapshot(text, runner, this.listCases(true), safe(() => runner.buildPrompt(text)), baseline);
+	}
+
+	private async scoreSnapshot(text: string, runner: EvalRunner, snapshot: EvalCaseRow[], prompt: string | undefined, baseline?: number): Promise<VariantScore> {
+		const cases = snapshot.filter((c) => c.enabled === 1);
+
 		const results: CaseResult[] = [];
-		let replyCache: string | undefined;
+		const replies = new Map<string, Promise<string>>();
 
 		for (const c of cases) {
 			const critical = c.critical === 1;
@@ -242,19 +263,21 @@ export class PromptLab {
 				});
 				continue;
 			}
-			// Behavioural: one real turn per candidate, shared across reply cases.
+			// Cache only identical input in this candidate; rejected promises stay local.
 			try {
-				if (replyCache === undefined) replyCache = await runner.runTurn(c.input ?? "", text);
+				const input = c.input ?? "";
+				let pending = replies.get(input);
+				if (!pending) {
+					pending = Promise.resolve().then(() => runner.runTurn(input, text));
+					replies.set(input, pending);
+				}
+				const reply = await pending;
+				const matched = new RegExp(c.check_value, "i").test(reply);
+				results.push({ ...base, passed: c.check_kind === "reply_matches" ? matched : !matched,
+					detail: matched ? `回复匹配 /${c.check_value}/` : `回复不匹配 /${c.check_value}/：${reply.slice(0, 120)}` });
 			} catch (err) {
 				results.push({ ...base, passed: false, detail: `回合执行失败：${err instanceof Error ? err.message : String(err)}（无法判定，按失败计）` });
-				continue;
 			}
-			const matched = new RegExp(c.check_value, "i").test(replyCache);
-			results.push({
-				...base,
-				passed: c.check_kind === "reply_matches" ? matched : !matched,
-				detail: matched ? `回复匹配 /${c.check_value}/` : `回复不匹配 /${c.check_value}/：${replyCache.slice(0, 120)}`,
-			});
 		}
 
 		const passed = results.filter((r) => r.passed).length;
@@ -276,6 +299,35 @@ export class PromptLab {
 			recommended,
 			baseline: b,
 		};
+	}
+
+	private caseSetHash(cases = this.listCases(true)): string {
+		return hash(JSON.stringify([...cases].sort((a, b) => a.id.localeCompare(b.id))));
+	}
+
+	private bindings(text: string, runner: EvalRunner, cases = this.listCases(true)) {
+		const baseline = runner.currentRules();
+		const baselinePrompt = runner.buildPrompt(baseline);
+		const candidatePrompt = runner.buildPrompt(text);
+		return { candidateHash: hash(text), baselineHash: hash(baseline), caseSetHash: this.caseSetHash(cases),
+			baselinePromptHash: hash(baselinePrompt), candidatePromptHash: hash(candidatePrompt),
+			contextHash: hash(JSON.stringify([EVALUATOR_VERSION, runner.evaluationContext?.() ?? baselinePrompt])),
+			baselineText: baseline, baselinePrompt, candidatePrompt };
+	}
+
+	/** Only this method issues applicable evidence. Both scores use one frozen case set. */
+	async evaluateVariant(input: { text: string; author?: string; rationale?: string }, runner: EvalRunner): Promise<{ variant: VariantRow; score: VariantScore }> {
+		const cases = this.listCases(true).map((c) => ({ ...c }));
+		const frozen = this.bindings(input.text, runner, cases);
+		const baseline = await this.scoreSnapshot(frozen.baselineText, runner, cases, frozen.baselinePrompt);
+		const candidate = await this.scoreSnapshot(input.text, runner, cases, frozen.candidatePrompt, baseline.score);
+		const current = this.bindings(input.text, runner);
+		if (JSON.stringify(frozen) !== JSON.stringify(current)) throw new Error("评测期间规则、用例或环境已改变，请重新 run。");
+		const { baselineText: _text, baselinePrompt: _bp, candidatePrompt: _cp, ...bindings } = frozen;
+		const receipt: EvaluationReceipt = { version: 1, ...bindings, baseline, candidate };
+		const variant = this.recordVariant({ ...input, score: candidate });
+		this.db.prepare("UPDATE prompt_variants SET results = ? WHERE id = ?").run(JSON.stringify({ receipt }), variant.id);
+		return { variant: this.getVariant(variant.id)!, score: candidate };
 	}
 
 	/** Persist a scored candidate (so a rejected one is still on record). */
@@ -316,28 +368,52 @@ export class PromptLab {
 	 * touches config), so `write` is injected and the snapshot is taken before it.
 	 */
 	apply(input: {
-		variantId?: string;
-		text: string;
+		variantId: string;
 		reason: string;
-		previousText: string;
-		newText: string;
-		scoreBefore?: number;
-		scoreAfter?: number;
+		runner: EvalRunner;
+		/** Synchronous write to the same SQLite DB; must throw before external side effects. */
 		write: (text: string) => void;
 	}): HistoryRow {
-		const id = randomUUID();
-		this.db
-			.prepare(
-				"INSERT INTO prompt_history (id, target, previous_text, new_text, variant_id, reason, score_before, score_after, applied_at, rolled_back_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-			)
-			.run(id, "prompt.rules", input.previousText, input.newText, input.variantId ?? null, input.reason, input.scoreBefore ?? null, input.scoreAfter ?? null, Date.now());
-		input.write(input.newText);
-		if (input.variantId) this.db.prepare("UPDATE prompt_variants SET status = 'applied' WHERE id = ?").run(input.variantId);
-		return this.db.prepare("SELECT * FROM prompt_history WHERE id = ?").get(id) as HistoryRow;
+		return this.atomic(() => {
+			const variant = this.getVariant(input.variantId);
+			if (!variant || variant.status !== "candidate" || variant.target !== "prompt.rules") throw new Error("候选不存在、已被判为不采纳或已经生效，请重新 run。");
+			let receipt: EvaluationReceipt | undefined;
+			try { receipt = JSON.parse(variant.results ?? "null")?.receipt; } catch { /* legacy/corrupt evidence fails closed */ }
+			if (!receipt || receipt.version !== 1) throw new Error("缺少有效评测凭据，请重新 run。");
+			const current = this.bindings(variant.text, input.runner);
+			for (const key of ["candidateHash", "baselineHash", "caseSetHash", "baselinePromptHash", "candidatePromptHash", "contextHash"] as const) {
+				if (receipt[key] !== current[key]) throw new Error("评测凭据已过期：规则、用例或环境已改变，请重新 run。");
+			}
+			const { baseline, candidate } = receipt;
+			if (!baseline || !candidate || !candidate.recommended || !Array.isArray(candidate.criticalFailures) || candidate.criticalFailures.length ||
+				!Number.isFinite(baseline.score) || !Number.isFinite(candidate.score) || candidate.score <= baseline.score || candidate.baseline !== baseline.score) {
+				throw new Error("评测结果未严格优于基线或关键用例失败，请重新 run。");
+			}
+			const id = randomUUID();
+			this.db.prepare("INSERT INTO prompt_history (id, target, previous_text, new_text, variant_id, reason, score_before, score_after, applied_at, rolled_back_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)")
+				.run(id, "prompt.rules", current.baselineText, variant.text, variant.id, input.reason, baseline.score, candidate.score, Date.now());
+			this.db.prepare("UPDATE prompt_variants SET status = 'applied' WHERE id = ?").run(variant.id);
+			// No await between freshness check and write. Notifications belong after commit.
+			input.write(variant.text);
+			return this.db.prepare("SELECT * FROM prompt_history WHERE id = ?").get(id) as HistoryRow;
+		});
+	}
+
+	private atomic<T>(fn: () => T): T {
+		this.db.exec("SAVEPOINT prompt_lab_write");
+		try {
+			const result = fn();
+			this.db.exec("RELEASE prompt_lab_write");
+			return result;
+		} catch (err) {
+			this.db.exec("ROLLBACK TO prompt_lab_write");
+			this.db.exec("RELEASE prompt_lab_write");
+			throw err;
+		}
 	}
 
 	history(limit = 10): HistoryRow[] {
-		return this.db.prepare("SELECT * FROM prompt_history ORDER BY applied_at DESC LIMIT ?").all(limit) as HistoryRow[];
+		return this.db.prepare("SELECT * FROM prompt_history ORDER BY applied_at DESC, rowid DESC LIMIT ?").all(limit) as HistoryRow[];
 	}
 
 	/**
@@ -345,7 +421,8 @@ export class PromptLab {
 	 * entry can be undone (rolling back an old one would silently discard the
 	 * changes made since, which is never what anyone means).
 	 */
-	rollback(id: string, write: (text: string) => void, now = Date.now()): HistoryRow | undefined {
+	rollback(id: string, write: (text: string) => void, currentRules: () => string, now = Date.now()): HistoryRow | undefined {
+		return this.atomic(() => {
 		const row = this.db.prepare("SELECT * FROM prompt_history WHERE id = ?").get(id) as HistoryRow | undefined;
 		if (!row) return undefined;
 		if (row.rolled_back_at) throw new Error("该变更已经回滚过了");
@@ -353,10 +430,12 @@ export class PromptLab {
 		if (latest && latest.id !== row.id) {
 			throw new Error(`只能回滚最近一次变更（最近一次是 ${latest.id}，${new Date(latest.applied_at).toISOString().slice(0, 16)}）`);
 		}
+		if (currentRules() !== row.new_text) throw new Error("当前规则已被管理员修改，不能覆盖；请先核对历史。");
 		write(row.previous_text ?? "");
 		this.db.prepare("UPDATE prompt_history SET rolled_back_at = ? WHERE id = ?").run(now, id);
 		this.db.prepare("UPDATE prompt_variants SET status = 'rejected' WHERE id = ?").run(row.variant_id ?? "");
 		return { ...row, rolled_back_at: now };
+		});
 	}
 
 	/** Drop old history/variant rows so the tables cannot grow forever. */

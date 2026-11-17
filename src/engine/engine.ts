@@ -10,7 +10,8 @@
  * Alias / relay model ids (not in the pi-ai registry) are supported by cloning a
  * base model of the matching api type and overriding id + baseUrl.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import type { RunObserver } from "./run-lifecycle.js";
 import { DurableRuntime } from "./durable/runtime.js";
 import { Agent, type AgentTool } from "@earendil-works/pi-agent-core";
 import type { AgentEvent, AgentMessage, FinishTurn, StreamFn } from "@earendil-works/pi-agent-core";
@@ -98,6 +99,7 @@ import type { FileSystemService } from "../filesystem/filesystem-service.js";
 import type { ReportService } from "../reports/report-service.js";
 import type { DownloadService } from "../downloads/download-service.js";
 import { buildSystemPrompt, buildTools, guardTool, withTelemetry } from "./definition.js";
+import { containsConcreteCredential } from "../im/credential-egress.js";
 import { LegacySettleGate, legacyGateEligible } from "./legacy-settle-gate.js";
 import type { UpdateOperations } from "./tools/update.js";
 import { hasActiveShellCommands } from "./tools/shell.js";
@@ -557,7 +559,7 @@ export class EmployeeEngine implements EmployeeRuntime {
 		private readonly filesystem: FileSystemService,
 		private readonly reportService: ReportService,
 		private readonly downloadService: DownloadService,
-		private readonly paths: { builtinSkillsDir: string; userSkillsDir: string; shellAuditLogPath?: string; proposalsDir?: string; userDataDir?: string },
+		private readonly paths: { builtinSkillsDir: string; userSkillsDir: string; shellAuditLogPath?: string; proposalsDir?: string; userDataDir?: string; runObserver?: RunObserver; parameterFiles?: import("./improvement/parameter-files.js").RunParameterFiles; catalogPresentation?: ReturnType<typeof import("./improvement/catalog-adapter.js").createCatalogImprovementHook>; improvementStatus?: () => unknown; improvementRollback?: (issueId: string) => { ok: boolean; reason?: string } },
 		options: EngineOptions = {},
 	) {
 		this.opts = { timeoutMs: options.timeoutMs ?? 0, streamFn: options.streamFn, retrySleepFn: options.retrySleepFn, kernel: options.kernel ?? "legacy", contextStore: options.contextStore };
@@ -3615,23 +3617,21 @@ export class EmployeeEngine implements EmployeeRuntime {
 		}
 	}
 
-	/**
-	 * Assemble the system prompt as it WOULD be with `rules` — same inputs as the
-	 * live session build, so a `prompt_includes` case measures the real article and
-	 * not a hand-made approximation of it.
-	 */
-	buildPromptWithRules(conversationId: string, rules: string): string {
-		return buildSystemPrompt(this.promptPartsFor(conversationId, rules));
+	/** Hash only: credentials and supplier configuration never enter evaluation receipts as plaintext. */
+	private evaluationContext(): string {
+		const cfg = this.config.all();
+		return createHash("sha256").update(JSON.stringify({ evaluator: "reply-fixture-only-v2", model: cfg.model, revision: this.config.revision, kernel: this.opts.kernel })).digest("hex");
 	}
 
-	/**
-	 * The prompt parts for a conversation — the SINGLE assembly path, shared by the
-	 * live session build and by prompt-lab evaluation. Sharing it is not tidiness:
-	 * an evaluator that assembles a slightly different prompt than production
-	 * measures the wrong article, and every score it produces is a lie.
-	 *
-	 * `rulesOverride` (used only by the lab) replaces prompt.rules for this call.
-	 */
+	buildPromptWithRules(_conversationId: string, rules: string): string {
+		// Evaluation intentionally omits production skills, memory, persona and extra instructions.
+		// Its receipts cover this declared fixture context, not complete production equivalence.
+		return buildSystemPrompt({ name: "Evaluation", conversationId: "eval:fixture", language: "zh-CN",
+			kbEnabled: true, learnEnabled: true, manageEnabled: true, researchEnabled: true,
+			browserEnabled: true, schedulerEnabled: true, documentsEnabled: true, filesystemEnabled: true, reportsEnabled: true, downloadsEnabled: true, rules });
+	}
+
+	/** Live conversation context. The lab uses a separate declared fixture without production data. */
 	private promptPartsFor(conversationId: string, rulesOverride?: string) {
 		const cfg = this.config.all();
 		const disabled = new Set(cfg.skills?.disabled ?? []);
@@ -3669,27 +3669,14 @@ export class EmployeeEngine implements EmployeeRuntime {
 	}
 
 	/**
-	 * Run ONE isolated turn with `rulesOverride` as the rules, for prompt-lab
-	 * evaluation. Returns the reply. Never persists, never records telemetry, never
-	 * mutates config: the override lives in a per-conversation map that is cleared
-	 * in `finally`, and the session is dropped on both ends so no cached agent
-	 * keeps the candidate prompt.
-	 *
-	 * Evaluation runs act WITHOUT an IM actor, so guarded tools resolve to the
-	 * default (viewer) role. That is intentional: behavioural cases should assert
-	 * on wording, honesty and refusal behaviour — not on privileged execution.
+	 * Reply-only evaluation uses a tool-free, bounded Agent outside live session
+	 * state. A viewer role is not a sandbox: viewer tools may still access data
+	 * or mutate knowledge. Explicitly having no tools prevents those effects.
+	 * Action-based evaluations require separate fixture adapters, never live tools.
 	 */
 	async runEvalTurn(conversationId: string, rulesOverride: string, input: string): Promise<string> {
-		this.promptOverrides.set(conversationId, rulesOverride);
-		try {
-			this.dropSession(conversationId);
-			const agent = this.getOrCreateSession(conversationId);
-			const result = await this.send(agent, input, { ephemeral: true });
-			return result.reply ?? "";
-		} finally {
-			this.promptOverrides.delete(conversationId);
-			this.dropSession(conversationId);
-		}
+		if (rulesOverride.length > 32_000 || input.length > 8_000 || containsConcreteCredential(rulesOverride) || containsConcreteCredential(input)) throw Error("评测只接受有界且不含凭据的独立用例。");
+		return this.complete(this.buildPromptWithRules(conversationId, rulesOverride), input, { timeoutMs: 60_000 });
 	}
 
 	/**
@@ -4426,7 +4413,7 @@ export class EmployeeEngine implements EmployeeRuntime {
 		// delivery mean that chat, never the scratch id (field 2026-11-07).
 		const originConversationId = this.resolveOriginConversation?.(conversationId);
 
-		return buildTools({ originConversationId, kbEnabled: cfg.kb.enabled, learnEnabled: cfg.kb.learn.enabled, manageEnabled: cfg.kb.manage.enabled, researchEnabled: cfg.kb.research.enabled, browserEnabled: cfg.browser.enabled, schedulerEnabled: cfg.scheduler.enabled, documentsEnabled: cfg.documents.enabled, filesystemEnabled: cfg.filesystem.enabled, reportsEnabled: cfg.reports.enabled, downloadsEnabled: cfg.downloads.enabled, knowledge: this.knowledge, browser: this.browser, computer: this.computer, scheduler: this.scheduler, documents: this.documents, filesystem: this.filesystem, reportService: this.reportService, downloadService: this.downloadService, skillWriter: this.skillWriter, userSkillsDir: this.paths.userSkillsDir, config: this.config, resolveActor: (cid) => this.turnActor.get(cid), resolveMemoryContext: (cid) => this.turnMemoryContext.get(cid) ?? deriveMemoryContext(this.turnActor.get(cid), cid), onRoleRefusal: (cid, info) => this.noteAuthorizationNeeded(cid, info), onSkillsChanged: () => this.markSkillsChanged(), onMemoryChanged: () => this.markMemoryChanged(), onConfigChanged: () => this.markConfigChanged(), listSkills: () => this.listSkills(), updates: this.updates, playwrightCliPath: this.playwrightCliPath, shellAuditLogPath: this.paths.shellAuditLogPath, userDataDir: this.paths.userDataDir, conversationId, isVisionModel: () => this.sessions.get(conversationId)?.state.model.input.includes("image") ?? false, resolveFileSender: (cid) => this.turnSendFile.get(cid), resolveImageSender: (cid) => this.turnSendImage.get(cid), screenshotDir: async () => { try { return await this.downloadService.dir(); } catch { return undefined; } }, listConversations: () => this.history.listConversations().map((c) => ({ id: c.id, title: c.title, origin: c.origin })), listMembers: (cid) => this.history.listMembers(cid).map((m) => ({ staffId: m.staff_id, name: m.name, lastSeenAt: m.last_seen_at, messageCount: m.message_count })), onToolEvent: (e) => this.recordToolTelemetry(conversationId, e), telemetry: this.telemetry, proposals: this.proposals, proposalsDir: this.paths.proposalsDir, promptLab: this.promptLab, runEvalTurn: async (input, rules) => this.runEvalTurn(`eval:${conversationId}`, rules, input), buildPromptWithRules: (rules) => this.buildPromptWithRules(conversationId, rules), mcp: this.opts.kernel === "durable"
+		return buildTools({ originConversationId, kbEnabled: cfg.kb.enabled, learnEnabled: cfg.kb.learn.enabled, manageEnabled: cfg.kb.manage.enabled, researchEnabled: cfg.kb.research.enabled, browserEnabled: cfg.browser.enabled, schedulerEnabled: cfg.scheduler.enabled, documentsEnabled: cfg.documents.enabled, filesystemEnabled: cfg.filesystem.enabled, reportsEnabled: cfg.reports.enabled, downloadsEnabled: cfg.downloads.enabled, knowledge: this.knowledge, browser: this.browser, computer: this.computer, scheduler: this.scheduler, documents: this.documents, filesystem: this.filesystem, reportService: this.reportService, downloadService: this.downloadService, skillWriter: this.skillWriter, userSkillsDir: this.paths.userSkillsDir, config: this.config, resolveActor: (cid) => this.turnActor.get(cid), resolveMemoryContext: (cid) => this.turnMemoryContext.get(cid) ?? deriveMemoryContext(this.turnActor.get(cid), cid), onRoleRefusal: (cid, info) => this.noteAuthorizationNeeded(cid, info), onSkillsChanged: () => this.markSkillsChanged(), onMemoryChanged: () => this.markMemoryChanged(), onConfigChanged: () => this.markConfigChanged(), listSkills: () => this.listSkills(), updates: this.updates, playwrightCliPath: this.playwrightCliPath, shellAuditLogPath: this.paths.shellAuditLogPath, userDataDir: this.paths.userDataDir, runObserver: this.paths.runObserver, parameterFiles: this.paths.parameterFiles, catalogPresentation: this.paths.catalogPresentation, improvementStatus: this.paths.improvementStatus, improvementRollback: this.paths.improvementRollback, conversationId, isVisionModel: () => this.sessions.get(conversationId)?.state.model.input.includes("image") ?? false, resolveFileSender: (cid) => this.turnSendFile.get(cid), resolveImageSender: (cid) => this.turnSendImage.get(cid), screenshotDir: async () => { try { return await this.downloadService.dir(); } catch { return undefined; } }, listConversations: () => this.history.listConversations().map((c) => ({ id: c.id, title: c.title, origin: c.origin })), listMembers: (cid) => this.history.listMembers(cid).map((m) => ({ staffId: m.staff_id, name: m.name, lastSeenAt: m.last_seen_at, messageCount: m.message_count })), onToolEvent: (e) => this.recordToolTelemetry(conversationId, e), telemetry: this.telemetry, proposals: this.proposals, proposalsDir: this.paths.proposalsDir, promptLab: this.promptLab, runEvalTurn: async (input, rules) => this.runEvalTurn(conversationId, rules, input), buildPromptWithRules: (rules) => this.buildPromptWithRules(conversationId, rules), evaluationContext: () => this.evaluationContext(), mcp: this.opts.kernel === "durable"
 					// Under durable the MCP surface lives in its OWN registry
 					// extension (`ve-mcp`) so it can be replaced live — passing it here
 					// as well would register every MCP tool twice (the harness

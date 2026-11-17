@@ -14,6 +14,7 @@ import type { ReportService } from "../reports/report-service.js";
 import type { DownloadService } from "../downloads/download-service.js";
 import type { SkillWriter } from "./skills/skill-writer.js";
 import type { ConfigStore } from "../db/config-store.js";
+import type { RunObserver } from "./run-lifecycle.js";
 import type { WorkItemStore } from "../db/work-item-store.js";
 import { createWorkTools } from "./tools/work.js";
 import { stopBackgroundProcesses } from "./tools/shell.js";
@@ -135,6 +136,12 @@ export interface ToolSetOptions {
 	shellAuditLogPath?: string;
 	/** Profile user-data dir; `run_script` writes parameter files under it. */
 	userDataDir?: string;
+	/** Actual shell lifetime events, including background completion. */
+	runObserver?: RunObserver;
+	parameterFiles?: import("./improvement/parameter-files.js").RunParameterFiles;
+	catalogPresentation?: ReturnType<typeof import("./improvement/catalog-adapter.js").createCatalogImprovementHook>;
+	improvementStatus?: () => unknown;
+	improvementRollback?: (issueId: string) => { ok: boolean; reason?: string };
 	/**
 	 * Resolves the current turn's channel file-sender for a conversation (set by
 	 * the engine from the inbound context), or undefined when the channel can't
@@ -186,6 +193,8 @@ export interface ToolSetOptions {
 	runEvalTurn?: (input: string, variantText: string) => Promise<string>;
 	/** Assembles the system prompt as it would be with a candidate rules text. */
 	buildPromptWithRules?: (rules: string) => string;
+	/** Fingerprint of the evaluator model, configuration revision and engine contract. */
+	evaluationContext?: () => string;
 	/** MCP external tools: enabled flag from capabilities.mcp, tools from the
 	 * connector manager's cache (empty until its first refresh lands). */
 	mcp?: { enabled: boolean; tools: AgentTool<any>[] };
@@ -320,8 +329,8 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 	if (options.browserEnabled && options.downloadsEnabled)
 		tools.push(...guardAll("browser", createDownloadTools(options.downloadService, options.browser, () => options.conversationId)));
 	if (options.documentsEnabled)
-		tools.push(...guardAll("documents", createDocumentTools(options.documents, options.conversationId, options.resolveFileSender)));
-	if (options.filesystemEnabled) tools.push(...guardAll("filesystem", createFilesystemTools(options.filesystem)));
+		tools.push(...guardAll("documents", createDocumentTools(options.documents, options.conversationId, options.resolveFileSender, options.catalogPresentation)));
+	if (options.filesystemEnabled) tools.push(...guardAll("filesystem", createFilesystemTools(options.filesystem, options.conversationId)));
 	if (options.workerTaskDetail) {
 		tools.push(guarded("telemetry", createWorkerTaskDetailTool(options.workerTaskDetail)));
 	}
@@ -440,6 +449,7 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 		onConfigChanged: options.onConfigChanged,
 		conversationId: options.conversationId,
 		auditLogPath: options.shellAuditLogPath,
+		runObserver: options.runObserver,
 		// Process-hygiene contract ledger lives in the profile dir (same root the
 		// engine already hands to run_script for its parameter files).
 		processContractsPath: options.userDataDir ? join(options.userDataDir, "process-contracts.json") : undefined,
@@ -457,6 +467,7 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 		tools.push(createRunScriptTool({
 			...shellDeps,
 			userDataDir: options.userDataDir,
+			parameterFiles: options.parameterFiles,
 			runCommand: async (input) => {
 				const result = await executeCommand(shellDeps, input, input.signal);
 				const text = result.content.map((c) => c.text).join("\n");
@@ -467,6 +478,8 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 	// Full-config read/write for headless deployments — every block the desktop
 	// settings UI exposes, editable from an admin's 1:1 chat (security excluded).
 	tools.push(createManageSettingsTool({
+		improvementStatus: options.improvementStatus,
+		improvementRollback: options.improvementRollback,
 		config: options.config,
 		resolveActor: options.resolveActor,
 		onConfigChanged: options.onConfigChanged,
@@ -509,6 +522,7 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 			onConfigChanged: options.onConfigChanged,
 			runTurn: options.runEvalTurn,
 			buildPrompt: options.buildPromptWithRules,
+			evaluationContext: options.evaluationContext,
 		}));
 	}
 	// Instrument LAST so the wrapper sits outside every other wrapper (including

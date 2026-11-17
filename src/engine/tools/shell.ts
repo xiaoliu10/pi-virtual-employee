@@ -28,11 +28,13 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { bool, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ConfigStore } from "../../db/config-store.js";
 import { MAX_TIMEOUT_SEC } from "../../shared/timeouts.js";
 import { CommandSession } from "../command-session.js";
+import { commandOutcome, notifyRunObserver, type RunContext, type RunObserver, type RunStarted } from "../run-lifecycle.js";
 import { maskId, refuse, isSchedulerActor, isExplicitConfirmation, type ActorContext } from "./admin.js";
 import { gateDangerousKillForCommand, handleProcessHygieneAction, type ProcessHygieneParams } from "./process-hygiene.js";
 import { effectiveActorRole, resolveRole, ROLE_RANK, type Role } from "../../security/permissions.js";
@@ -86,6 +88,8 @@ function gateCommandRole(
 }
 
 export interface ShellToolDeps {
+	/** Trusted process lifetime notifications; independent of optimization settings. */
+	runObserver?: RunObserver;
 	config: ConfigStore;
 	resolveActor: (conversationId: string) => ActorContext;
 	/** Called after a successful write so cached sessions rebuild on next turn. */
@@ -113,6 +117,7 @@ function audit(path: string | undefined, event: Record<string, unknown>): void {
 }
 
 interface SessionEntry {
+	runContext: RunContext;
 	process: CommandSession;
 	command: string;
 	conversationId: string;
@@ -391,7 +396,7 @@ export function wrapWindowsShellCommand(command: string): string {
 }
 
 /** Spawn once and retain supervision independently of any tool's wait. */
-function startCommand(command: string, timeoutSec: number, workingDir?: string): CommandSession {
+function startCommand(command: string, timeoutSec: number, workingDir?: string): { process: CommandSession; closed: Promise<void> } {
 	const plan = planExecution(command);
 	const common = {
 		stdio: ["ignore", "pipe", "pipe"] as ("ignore" | "pipe" | "ipc" | number)[],
@@ -411,7 +416,10 @@ function startCommand(command: string, timeoutSec: number, workingDir?: string):
 	if (plan.mode === "direct") child = spawn(plan.file, plan.args, common);
 	else if (process.platform === "win32") child = spawn(`${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\cmd.exe`, ["/d", "/s", "/c", wrapWindowsShellCommand(plan.command)], common);
 	else child = spawn("/bin/sh", ["-c", plan.command], common);
-	return new CommandSession(child, timeoutSec, killProcessTree);
+	// CommandSession.stop() settles early. Keep the observer lease until actual
+	// close (including failed spawn), without changing existing stop/poll behavior.
+	const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+	return { process: new CommandSession(child, timeoutSec, killProcessTree), closed };
 }
 
 function sessionResult(entry: SessionEntry, offset?: number) {
@@ -425,7 +433,7 @@ function sessionResult(entry: SessionEntry, offset?: number) {
 	return {
 		content: [{ type: "text" as const, text: `命令：${entry.command}\n会话：${proc.id}（pid=${proc.pid ?? "无"}）\n${state}\n日志 nextOffset=${log.nextOffset}${log.hasMore ? "，仍有后续日志" : ""}${log.truncated ? "；较早日志已超出保留范围" : ""}\n\n${log.output || "（暂无输出；进程已创建不等于脚本已就绪）"}` }],
 		details: {
-			sessionId: proc.id, pid: proc.pid ?? null, command: entry.command, background: entry.background,
+			sessionId: proc.id, runId: entry.runContext.runId, pid: proc.pid ?? null, command: entry.command, background: entry.background,
 			status: proc.status, code: proc.code, timedOut: proc.status === "timed_out", timeoutSec: proc.timeoutSec,
 			startedAt: proc.startedAt, durationMs: (proc.endedAt ?? Date.now()) - proc.startedAt,
 			...log, output: log.output.slice(0, 2000),
@@ -446,7 +454,7 @@ function sessionResult(entry: SessionEntry, offset?: number) {
 
 export async function executeCommand(
 	deps: ShellToolDeps,
-	input: { command?: string; workingDir?: string; background?: boolean },
+	input: { command?: string; workingDir?: string; background?: boolean; runContext?: RunContext },
 	signal?: AbortSignal,
 ): Promise<{ content: { type: "text"; text: string }[]; details: Record<string, unknown> }> {
 	const { command, workingDir, background = false } = input;
@@ -518,8 +526,17 @@ export async function executeCommand(
 			if ([...sessions.values()].filter((entry) => entry.process.status === "running").length >= MAX_RUNNING_COMMANDS) {
 				return refuse(`已有 ${MAX_RUNNING_COMMANDS} 条命令在运行，请先用 manage_process 查看或结束已有任务。`);
 			}
-			const proc = startCommand(raw, timeoutSec, cwd);
-			const entry: SessionEntry = { process: proc, command: raw, conversationId: deps.conversationId, ownerId: gate.actor.senderId, channel: via, background };
+			const { process: proc, closed } = startCommand(raw, timeoutSec, cwd);
+			const runContext: RunContext = input.runContext ? { runId: input.runContext.runId, scriptPath: input.runContext.scriptPath, versionId: input.runContext.versionId, taskId: input.runContext.taskId } : { runId: randomUUID() };
+			const observer = deps.runObserver;
+			const started: RunStarted = { ...runContext, processSessionId: proc.id, conversationId: deps.conversationId, startedAt: proc.startedAt, background };
+			// A spawn attempt gets a terminal not-started record on OS spawn failure.
+			const observedStart = proc.started.then(() => notifyRunObserver(observer, "started", started));
+			void Promise.all([observedStart, proc.completed, closed]).then(() => {
+				const endedAt = Date.now();
+				notifyRunObserver(observer, "finished", { ...started, endedAt, durationMs: endedAt - started.startedAt, status: proc.status, code: proc.code, outcome: commandOutcome(proc.status, proc.code) });
+			});
+			const entry: SessionEntry = { runContext, process: proc, command: raw, conversationId: deps.conversationId, ownerId: gate.actor.senderId, channel: via, background };
 			sessions.set(proc.id, entry);
 			console.log(`[shell] run_command by ${actorId} (${via}) session=${proc.id} background=${background} timeout=${timeoutSec}s: ${raw}`);
 			audit(deps.auditLogPath, { event: "start", actor: actorId, channel: via, sessionId: proc.id, command: raw, cwd: cwd ?? null, timeoutSec, background });
@@ -568,7 +585,8 @@ export function createRunCommandTool(deps: ShellToolDeps): AgentTool {
 			background: opt(bool({ description: "true=后台启动并返回 sessionId，再用 manage_process poll/log 跟踪；默认 false=同步等待命令结束。" })),
 		}, { open: true }),
 		async execute(_toolCallId, params, signal) {
-			return executeCommand(deps, params as { command?: string; workingDir?: string; background?: boolean }, signal);
+			const { command, workingDir, background } = params as { command?: string; workingDir?: string; background?: boolean };
+			return executeCommand(deps, { command, workingDir, background }, signal);
 		},
 	};
 }

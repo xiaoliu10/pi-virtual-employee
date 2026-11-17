@@ -26,12 +26,13 @@
  * would not have fixed (it would still receive argv, still re-tokenize, and add
  * path-mapping problems on top).
  */
-import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { isAbsolute, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { bool, lit, obj, opt, str, union, map } from "@earendil-works/pi-schema";
 import type { ShellToolDeps } from "./shell.js";
+import type { RunContext } from "../run-lifecycle.js";
+import { defaultParameterFiles, type RunParameterFiles } from "../improvement/parameter-files.js";
 
 /** Where the parameter files live, relative to the app's user data dir. */
 export const PARAM_DIR = "script-params";
@@ -48,12 +49,14 @@ const PARAM_FLAG = "--params-file";
 export interface RunScriptDeps extends ShellToolDeps {
 	/** Absolute path of the profile's user-data directory (holds PARAM_DIR). */
 	userDataDir: string;
+	/** Profile singleton subscribed to ImprovementRunTracker; never replaces the executor observer. */
+	parameterFiles?: RunParameterFiles;
 	/**
 	 * Execute a command through the EXISTING run_command path so the role gate,
 	 * the executable allowlist, the audit trail and the session bookkeeping all
 	 * stay in one place — this tool must not become a second, weaker executor.
 	 */
-	runCommand: (input: { command: string; workingDir?: string; background?: boolean; signal?: AbortSignal }) => Promise<
+	runCommand: (input: { command: string; workingDir?: string; background?: boolean; signal?: AbortSignal; runContext?: RunContext }) => Promise<
 		{ text: string; isError?: boolean }
 	>;
 }
@@ -129,36 +132,38 @@ export function createRunScriptTool(deps: RunScriptDeps): AgentTool {
 				body = JSON.stringify(input.params ?? {}, null, 2);
 			}
 
-			// One directory per SCRIPT FILE so two same-named scripts in different
-			// folders never overwrite each other's parameters ("a/job.py" vs
-			// "b/job.py" share the stem "job"). The hash suffix distinguishes them;
-			// the readable stem stays so the directory is still easy to inspect.
-			const stem = paramDirName(script);
-			const dir = join(deps.userDataDir, PARAM_DIR, stem);
-			const file = join(dir, "params.json");
+			const parameterFiles = deps.parameterFiles ?? defaultParameterFiles(deps.userDataDir);
+			const runContext: RunContext = { runId: randomUUID(), scriptPath: script };
+			let file: string;
 			try {
-				mkdirSync(dirname(file), { recursive: true });
-				// UTF-8 without BOM: Node and python both read it as UTF-8, and a BOM
-				// would make python's json.load fail on some versions.
-				writeFileSync(file, body, "utf8");
-			} catch (err) {
-				return refuse(`参数文件写入失败：${err instanceof Error ? err.message : String(err)}`);
+				file = parameterFiles.allocate(runContext.runId, paramDirName(script), body);
+			} catch {
+				return refuse("参数文件能力不可用：容量已满、路径不安全或需要核对遗留运行；未执行脚本。请核对运行状态后重试。");
 			}
 
 			const runtime = input.runtime ?? inferRuntime(ext);
 			// Quote the two PATHS (they may contain spaces) but never the data: the
 			// data is in the file, so nothing here needs escaping for content.
 			const command = buildCommand(runtime, script, file);
-			const result = await deps.runCommand({
-				command,
-				workingDir: input.workingDir ? resolve(input.workingDir) : undefined,
-				background: input.background,
-				// Forward the turn's abort signal: without it an aborted turn could
-				// not cancel a synchronous run_script, while the same call through
-				// run_command WOULD cancel — a silent behavioural difference between
-				// two tools that share one executor.
-				signal,
-			});
+			let result: Awaited<ReturnType<RunScriptDeps["runCommand"]>>;
+			try {
+				result = await deps.runCommand({
+					command,
+					runContext,
+					workingDir: input.workingDir ? resolve(input.workingDir) : undefined,
+					background: input.background,
+					// Forward the turn's abort signal: without it an aborted turn could
+					// not cancel a synchronous run_script, while the same call through
+					// run_command WOULD cancel — a silent behavioural difference between
+					// two tools that share one executor.
+					signal,
+				});
+			} catch (error) {
+				// A thrown adapter may have launched a process; only terminal observation is safe.
+				parameterFiles.invocationReturned(runContext.runId, {});
+				throw error;
+			}
+			parameterFiles.invocationReturned(runContext.runId, { refused: result.isError === true });
 			const preamble =
 				`参数已写入 ${file}\n` +
 				`执行：${command}\n` +
@@ -166,6 +171,7 @@ export function createRunScriptTool(deps: RunScriptDeps): AgentTool {
 			return {
 				content: [{ type: "text" as const, text: preamble + result.text }],
 				isError: result.isError,
+				details: { runId: runContext.runId, scriptPath: script, paramsFile: file },
 			} as never;
 		},
 	};

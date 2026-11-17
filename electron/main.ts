@@ -9,7 +9,7 @@
 import os from "node:os";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, screen, shell } from "electron";
 import { mkdir, readFile, writeFile, copyFile, readdir, rm } from "node:fs/promises";
-import { appendFileSync, existsSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import util from "node:util";
 import { runInstallTeardown } from "./install-cleanup.js";
@@ -55,6 +55,16 @@ import { buildSkillReviewPrompt, isNoNewSkillReply } from "../src/engine/skills/
 import { TelemetryStore } from "../src/db/telemetry-store.js";
 import { ProposalStore } from "../src/engine/proposals.js";
 import { PromptLab } from "../src/db/prompt-lab.js";
+import { ImprovementBudgetStore } from "../src/db/improvement-budget.js";
+import { ImprovementStore } from "../src/db/improvement-store.js";
+import { ImprovementRuntime } from "../src/engine/improvement/runtime.js";
+import { ImprovementCoordinator } from "../src/engine/improvement/coordinator.js";
+import { VersionBundles } from "../src/engine/improvement/versions.js";
+import { createDirectoryImprovementHook } from "../src/engine/improvement/directory-adapter.js";
+import { createCatalogImprovementHook } from "../src/engine/improvement/catalog-adapter.js";
+import { ImprovementControl } from "../src/engine/improvement/control.js";
+import { ImprovementRunTracker } from "../src/engine/improvement/run-tracker.js";
+import { ParameterFileManager } from "../src/engine/improvement/parameter-files.js";
 import { DocumentService } from "../src/documents/document-service.js";
 import { FileSystemService } from "../src/filesystem/filesystem-service.js";
 import { ArtifactStore } from "../src/db/artifact-store.js";
@@ -475,6 +485,17 @@ async function main(): Promise<void> {
 		: undefined;
 	const db = openDatabase(path.join(userData, "pi-employee.sqlite"), sqliteBinding);
 	const config = new ConfigStore(db);
+	const improvementControl = new ImprovementControl({ storage: new ImprovementBudgetStore(db) });
+	const improvementRuns = new ImprovementRunTracker();
+	const scriptParameterFiles = new ParameterFileManager(userData);
+	improvementRuns.subscribe(scriptParameterFiles);
+	const improvementStore = new ImprovementStore(db);
+	const improvementVersions = new VersionBundles({ db, rootDir: path.join(realpathSync(userData), "improvement-versions") });
+	const improvementCoordinator = new ImprovementCoordinator({ db, store: improvementStore, versions: improvementVersions, control: improvementControl, enabled: () => config.all().rsi.enabled });
+	const catalogPresentation = createCatalogImprovementHook({ coordinator: improvementCoordinator, enabled: () => config.all().rsi.enabled });
+	const improvementRuntime = new ImprovementRuntime({ config, store: improvementStore, control: improvementControl, runs: improvementRuns, coordinator: improvementCoordinator });
+	ipcMain.handle("improvement:status", () => improvementRuntime.status());
+	ipcMain.handle("improvement:rollback", (_event, issueId: string) => improvementRuntime.rollback(issueId));
 	const history = new HistoryStore(db);
 	// CCL ledger (P1 WorkSession wiring): the engine commits work:<id> turns and
 	// assembles their context from it; the work service reads the recovery brief.
@@ -543,6 +564,7 @@ async function main(): Promise<void> {
 	// two-step authorized delete tool). No directory is pre-created here — the
 	// service just resolves the configured whitelist at call time.
 	const filesystem = new FileSystemService(config);
+	filesystem.setImprovementCoordinator(createDirectoryImprovementHook({ coordinator: improvementCoordinator, enabled: () => config.all().rsi.enabled }));
 	filesystem.addAllowedDir(inboundDir);
 	// The per-profile script workspace is writable by default (write_text_file):
 	// authoring a script must not require the user to first edit a whitelist.
@@ -606,6 +628,7 @@ async function main(): Promise<void> {
 	await applyPendingImport({ db, config, knowledge, skillsDir: userSkillsDir });
 
 	const initialCfg = config.all();
+	improvementControl.setEnabled(initialCfg.rsi.enabled);
 
 	// Kernel migration gray switch (docs/design/ve-pi-session-migration.md §12):
 	// "pi-session" needs the pi runtime installed+verified before the engine
@@ -653,8 +676,13 @@ async function main(): Promise<void> {
 		userSkillsDir,
 		shellAuditLogPath: path.join(userData, "logs", "shell-audit.log"),
 		proposalsDir,
-		// run_script writes its parameter files here (script-params/<stem>/params.json).
+		// Every run keeps its own parameter file through actual process completion.
 		userDataDir: userData,
+		runObserver: improvementRuns,
+		parameterFiles: scriptParameterFiles,
+		catalogPresentation,
+		improvementStatus: () => improvementRuntime.status(),
+		improvementRollback: id => improvementRuntime.rollback(id),
 	}, {
 		timeoutMs: (initialCfg.general.requestTimeoutMin || 0) * 60_000,
 		kernel,
@@ -694,11 +722,18 @@ async function main(): Promise<void> {
 		void bounded.finally(() => app.quit());
 	});
 	engine.setComputerService(computer);
+	// Model/foreground work has priority; resident background processes do not starve optimization.
+	improvementControl.setForegroundProbe(() => !engine.isIdle() || improvementRuns.snapshot().some(run => !run.background));
+	const improvementTick = setInterval(() => {
+		improvementControl.tick();
+	}, 1000);
+	improvementTick.unref();
 	// Run telemetry: the employee's own record of how its turns went (my_stats tool;
 	// later, the input to a self-improvement proposal loop). Pruned at startup,
 	// alongside the other housekeeping sweeps.
 	const telemetry = new TelemetryStore(db);
 	engine.setTelemetryStore(telemetry);
+	const unsubscribeImprovementTelemetry = telemetry.subscribe(event => improvementRuntime.observeTelemetry(event));
 	engine.setProposalStore(new ProposalStore(proposalsDir));
 
 	// Work items (autonomous work phase 2): mined from daily conversations,
@@ -1685,6 +1720,9 @@ ${tailForProgress(decision.text)}`;
 	void startAcp();
 
 	app.on("will-quit", () => {
+		unsubscribeImprovementTelemetry();
+		clearInterval(improvementTick);
+		improvementRuntime.dispose();
 		try {
 			widgetServer?.closeAllConnections?.();
 			widgetServer?.close();
