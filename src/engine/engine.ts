@@ -3669,27 +3669,13 @@ export class EmployeeEngine implements EmployeeRuntime {
 	}
 
 	/**
-	 * Run ONE isolated turn with `rulesOverride` as the rules, for prompt-lab
-	 * evaluation. Returns the reply. Never persists, never records telemetry, never
-	 * mutates config: the override lives in a per-conversation map that is cleared
-	 * in `finally`, and the session is dropped on both ends so no cached agent
-	 * keeps the candidate prompt.
-	 *
-	 * Evaluation runs act WITHOUT an IM actor, so guarded tools resolve to the
-	 * default (viewer) role. That is intentional: behavioural cases should assert
-	 * on wording, honesty and refusal behaviour — not on privileged execution.
+	 * Reply-only evaluation uses a tool-free, bounded Agent outside live session
+	 * state. A viewer role is not a sandbox: viewer tools may still access data
+	 * or mutate knowledge. Explicitly having no tools prevents those effects.
+	 * Action-based evaluations require separate fixture adapters, never live tools.
 	 */
 	async runEvalTurn(conversationId: string, rulesOverride: string, input: string): Promise<string> {
-		this.promptOverrides.set(conversationId, rulesOverride);
-		try {
-			this.dropSession(conversationId);
-			const agent = this.getOrCreateSession(conversationId);
-			const result = await this.send(agent, input, { ephemeral: true });
-			return result.reply ?? "";
-		} finally {
-			this.promptOverrides.delete(conversationId);
-			this.dropSession(conversationId);
-		}
+		return this.complete(this.buildPromptWithRules(conversationId, rulesOverride), input, { timeoutMs: 60_000 });
 	}
 
 	/**
@@ -4426,7 +4412,7 @@ export class EmployeeEngine implements EmployeeRuntime {
 		// delivery mean that chat, never the scratch id (field 2026-11-07).
 		const originConversationId = this.resolveOriginConversation?.(conversationId);
 
-		return buildTools({ originConversationId, kbEnabled: cfg.kb.enabled, learnEnabled: cfg.kb.learn.enabled, manageEnabled: cfg.kb.manage.enabled, researchEnabled: cfg.kb.research.enabled, browserEnabled: cfg.browser.enabled, schedulerEnabled: cfg.scheduler.enabled, documentsEnabled: cfg.documents.enabled, filesystemEnabled: cfg.filesystem.enabled, reportsEnabled: cfg.reports.enabled, downloadsEnabled: cfg.downloads.enabled, knowledge: this.knowledge, browser: this.browser, computer: this.computer, scheduler: this.scheduler, documents: this.documents, filesystem: this.filesystem, reportService: this.reportService, downloadService: this.downloadService, skillWriter: this.skillWriter, userSkillsDir: this.paths.userSkillsDir, config: this.config, resolveActor: (cid) => this.turnActor.get(cid), resolveMemoryContext: (cid) => this.turnMemoryContext.get(cid) ?? deriveMemoryContext(this.turnActor.get(cid), cid), onRoleRefusal: (cid, info) => this.noteAuthorizationNeeded(cid, info), onSkillsChanged: () => this.markSkillsChanged(), onMemoryChanged: () => this.markMemoryChanged(), onConfigChanged: () => this.markConfigChanged(), listSkills: () => this.listSkills(), updates: this.updates, playwrightCliPath: this.playwrightCliPath, shellAuditLogPath: this.paths.shellAuditLogPath, userDataDir: this.paths.userDataDir, conversationId, isVisionModel: () => this.sessions.get(conversationId)?.state.model.input.includes("image") ?? false, resolveFileSender: (cid) => this.turnSendFile.get(cid), resolveImageSender: (cid) => this.turnSendImage.get(cid), screenshotDir: async () => { try { return await this.downloadService.dir(); } catch { return undefined; } }, listConversations: () => this.history.listConversations().map((c) => ({ id: c.id, title: c.title, origin: c.origin })), listMembers: (cid) => this.history.listMembers(cid).map((m) => ({ staffId: m.staff_id, name: m.name, lastSeenAt: m.last_seen_at, messageCount: m.message_count })), onToolEvent: (e) => this.recordToolTelemetry(conversationId, e), telemetry: this.telemetry, proposals: this.proposals, proposalsDir: this.paths.proposalsDir, promptLab: this.promptLab, runEvalTurn: async (input, rules) => this.runEvalTurn(`eval:${conversationId}`, rules, input), buildPromptWithRules: (rules) => this.buildPromptWithRules(conversationId, rules), mcp: this.opts.kernel === "durable"
+		return buildTools({ originConversationId, kbEnabled: cfg.kb.enabled, learnEnabled: cfg.kb.learn.enabled, manageEnabled: cfg.kb.manage.enabled, researchEnabled: cfg.kb.research.enabled, browserEnabled: cfg.browser.enabled, schedulerEnabled: cfg.scheduler.enabled, documentsEnabled: cfg.documents.enabled, filesystemEnabled: cfg.filesystem.enabled, reportsEnabled: cfg.reports.enabled, downloadsEnabled: cfg.downloads.enabled, knowledge: this.knowledge, browser: this.browser, computer: this.computer, scheduler: this.scheduler, documents: this.documents, filesystem: this.filesystem, reportService: this.reportService, downloadService: this.downloadService, skillWriter: this.skillWriter, userSkillsDir: this.paths.userSkillsDir, config: this.config, resolveActor: (cid) => this.turnActor.get(cid), resolveMemoryContext: (cid) => this.turnMemoryContext.get(cid) ?? deriveMemoryContext(this.turnActor.get(cid), cid), onRoleRefusal: (cid, info) => this.noteAuthorizationNeeded(cid, info), onSkillsChanged: () => this.markSkillsChanged(), onMemoryChanged: () => this.markMemoryChanged(), onConfigChanged: () => this.markConfigChanged(), listSkills: () => this.listSkills(), updates: this.updates, playwrightCliPath: this.playwrightCliPath, shellAuditLogPath: this.paths.shellAuditLogPath, userDataDir: this.paths.userDataDir, conversationId, isVisionModel: () => this.sessions.get(conversationId)?.state.model.input.includes("image") ?? false, resolveFileSender: (cid) => this.turnSendFile.get(cid), resolveImageSender: (cid) => this.turnSendImage.get(cid), screenshotDir: async () => { try { return await this.downloadService.dir(); } catch { return undefined; } }, listConversations: () => this.history.listConversations().map((c) => ({ id: c.id, title: c.title, origin: c.origin })), listMembers: (cid) => this.history.listMembers(cid).map((m) => ({ staffId: m.staff_id, name: m.name, lastSeenAt: m.last_seen_at, messageCount: m.message_count })), onToolEvent: (e) => this.recordToolTelemetry(conversationId, e), telemetry: this.telemetry, proposals: this.proposals, proposalsDir: this.paths.proposalsDir, promptLab: this.promptLab, runEvalTurn: async (input, rules) => this.runEvalTurn(conversationId, rules, input), buildPromptWithRules: (rules) => this.buildPromptWithRules(conversationId, rules), mcp: this.opts.kernel === "durable"
 					// Under durable the MCP surface lives in its OWN registry
 					// extension (`ve-mcp`) so it can be replaced live — passing it here
 					// as well would register every MCP tool twice (the harness

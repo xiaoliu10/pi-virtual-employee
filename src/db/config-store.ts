@@ -226,6 +226,8 @@ export interface AppConfig {
 		/** On-receipt acknowledgement: instantly reply a short message before the (slow) model runs. */
 		ack: { enabled: boolean; text: string };
 	};
+	/** Explicit profile authorization; never inherited from the legacy script-efficiency flag. */
+	rsi: { enabled: boolean };
 	general: {
 		autostart: boolean;
 		/** Conversation kernel (migration gray switch, design doc §12).
@@ -668,6 +670,7 @@ export interface AppConfig {
 }
 
 export const DEFAULTS: AppConfig = {
+	rsi: { enabled: false },
 	model: { suppliers: [], defaultSupplierId: "", defaultModelId: "", sessionAffinity: true },
 	identity: { name: "客服小派", role: "虚拟客服", duty: "在线为客户提供专业、礼貌、高效的服务", serviceHours: "7×24h" },
 	im: { enabled: false, channels: [], ack: { enabled: true, text: "👍 收到，正在处理…" } },
@@ -1216,8 +1219,26 @@ function migrateLegacy(db: DB): Supplier | null {
 	return supplier;
 }
 
+export function normalizeRsi(value: unknown): AppConfig["rsi"] {
+	return { enabled: !!value && typeof value === "object" && (value as { enabled?: unknown }).enabled === true };
+}
+
 export class ConfigStore {
+	private readonly listeners = new Set<(config: AppConfig) => void>();
 	constructor(private readonly db: DB) {}
+
+	/** Synchronous explicit-write notifications; normalization reads never notify. */
+	subscribe(listener: (config: AppConfig) => void): () => void {
+		this.listeners.add(listener);
+		return () => { this.listeners.delete(listener); };
+	}
+
+	private notify(config: AppConfig): void {
+		for (const listener of [...this.listeners]) {
+			try { listener(structuredClone(config)); }
+			catch { console.warn("[config] change listener failed"); }
+		}
+	}
 
 	all(): AppConfig {
 		const row = this.db.prepare("SELECT value FROM config WHERE key = 'appconfig'").get() as
@@ -1265,6 +1286,7 @@ export class ConfigStore {
 				}
 				const normalized = {
 					...merged,
+					rsi: normalizeRsi(merged.rsi),
 					model: normalizeModelConfig(parsed.model ?? merged.model),
 					im: normalizeIm(merged.im),
 					kb: normalizeKbResearch({ ...merged.kb, external: normalizeExternalProviders(merged.kb.external) }),
@@ -1349,6 +1371,7 @@ export class ConfigStore {
 	const merged = deepMerge(this.all(), patch);
 		const normalized = {
 			...merged,
+			rsi: normalizeRsi(merged.rsi),
 			model: normalizeModelConfig(merged.model),
 			im: normalizeIm(merged.im),
 			kb: { ...merged.kb, external: normalizeExternalProviders(merged.kb.external) },
@@ -1357,6 +1380,7 @@ export class ConfigStore {
 			computer: normalizeComputerConfig(merged.computer),
 		};
 		this.persist(normalized);
+		this.notify(normalized);
 		return normalized;
 	}
 
@@ -1377,6 +1401,8 @@ export class ConfigStore {
 		const merged = deepMerge(DEFAULTS, parsed);
 		const normalized = {
 			...merged,
+			// Imported artifacts cannot authorize automatic improvements in this profile.
+			rsi: { enabled: false },
 			model: normalizeModelConfig(parsed.model ?? merged.model),
 			im: normalizeIm(merged.im),
 			kb: { ...merged.kb, external: normalizeExternalProviders(merged.kb.external) },
@@ -1385,6 +1411,7 @@ export class ConfigStore {
 			computer: normalizeComputerConfig(merged.computer),
 		};
 		this.persist(normalized);
+		this.notify(normalized);
 		return normalized;
 	}
 
