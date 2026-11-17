@@ -161,6 +161,23 @@ test("owner and verified widget admin retain single-chat evaluation access",asyn
  }
 });
 
+test("configuration listeners observe only committed prompt apply and rollback",async(t)=>{
+ const {lab,runner,config,db,tool}=winning(t);const seen=[];
+ config.subscribe(c=>seen.push({rules:c.prompt.rules,transaction:db.isTransaction}));
+ const revision=config.revision;
+ assert.throws(()=>config.transaction(()=>{config.update({prompt:{rules:'aborted'}});throw Error('injected');}),/injected/);
+ assert.equal(config.revision,revision);assert.deepEqual(seen,[]);assert.equal(config.all().prompt.rules,'before');
+ const {variant}=await lab.evaluateVariant({text:'after'},runner);
+ const applied=await tool.execute('apply',{action:'apply',variantId:variant.id});assert.equal(applied.details.ok,true);
+ assert.deepEqual(seen,[{rules:'after',transaction:false}]);
+ db.exec("CREATE TRIGGER fail_rollback BEFORE UPDATE OF rolled_back_at ON prompt_history BEGIN SELECT RAISE(ABORT,'injected'); END");
+ assert.equal((await tool.execute('rollback',{action:'rollback',id:applied.details.historyId})).details.refused,true);
+ assert.equal(seen.length,1);assert.equal(config.all().prompt.rules,'after');
+ db.exec('DROP TRIGGER fail_rollback');
+ assert.equal((await tool.execute('rollback',{action:'rollback',id:applied.details.historyId})).details.ok,true);
+ assert.deepEqual(seen,[{rules:'after',transaction:false},{rules:'before',transaction:false}]);
+});
+
 test("persisted receipt survives a new lab instance; malformed evidence fails closed",async(t)=>{
  const {lab,db,runner,config}=winning(t);
  const {variant}=await lab.evaluateVariant({text:'after'},runner);
