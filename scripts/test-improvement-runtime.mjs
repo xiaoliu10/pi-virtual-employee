@@ -66,6 +66,15 @@ test('status conversation action requires verified admin but no confirmation and
  actor={...actor,senderId:'test-admin',chatType:'group'}; assert.equal((await tool.execute('status',{action:'rsi_status'})).details.refused,true);
 });
 
+test('rollback remains admin-only and available while disabled',async t=>{
+ const f=fixture(t);let calls=0;let actor={senderId:'test-admin',chatType:'single',channel:'dingtalk',text:'回退这项改进'};
+ const tool=createManageSettingsTool({config:f.config,conversationId:'dt:test',resolveActor:()=>actor,improvementRollback:id=>{assert.equal(id,'issue-one');calls++;return{ok:true};}});
+ assert.equal((await tool.execute('rollback',{action:'rsi_rollback',path:'issue-one'})).details.ok,true);
+ actor={...actor,senderId:'viewer'};assert.equal((await tool.execute('rollback',{action:'rsi_rollback',path:'issue-one'})).details.refused,true);
+ actor={...actor,senderId:'test-admin',chatType:'group'};assert.equal((await tool.execute('rollback',{action:'rsi_rollback',path:'issue-one'})).details.refused,true);
+ assert.equal(calls,1);
+});
+
 test('persistence errors are visible and do not lose in-memory process completion',t=>{
  const f=fixture(t); f.config.update({rsi:{enabled:true}});
  f.store.startRun=()=>{throw Error('database failure');};

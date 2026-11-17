@@ -139,6 +139,7 @@ export interface ToolSetOptions {
 	/** Actual shell lifetime events, including background completion. */
 	runObserver?: RunObserver;
 	improvementStatus?: () => unknown;
+	improvementRollback?: (issueId: string) => { ok: boolean; reason?: string };
 	/**
 	 * Resolves the current turn's channel file-sender for a conversation (set by
 	 * the engine from the inbound context), or undefined when the channel can't
@@ -475,6 +476,7 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 	// settings UI exposes, editable from an admin's 1:1 chat (security excluded).
 	tools.push(createManageSettingsTool({
 		improvementStatus: options.improvementStatus,
+		improvementRollback: options.improvementRollback,
 		config: options.config,
 		resolveActor: options.resolveActor,
 		onConfigChanged: options.onConfigChanged,

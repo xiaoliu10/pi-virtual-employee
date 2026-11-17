@@ -47,7 +47,7 @@ function canonical(value: unknown): string {
 }
 export const improvementHash = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
 const scopeKey = (scope: Scope): string => improvementHash(scope);
-function snapshot<T>(value: T): T { return JSON.parse(JSON.stringify(value)) as T; }
+function snapshot<T>(value: T): T { return structuredClone(value); }
 
 /** Coordinates only trusted registered recipes. Unregistered scripts remain diagnostic-only. */
 export class ImprovementCoordinator {
@@ -58,7 +58,11 @@ export class ImprovementCoordinator {
 			baseline TEXT NOT NULL,generation INTEGER NOT NULL,family TEXT NOT NULL,scope TEXT NOT NULL,
 			contract TEXT NOT NULL,environment TEXT NOT NULL);
 			CREATE TRIGGER IF NOT EXISTS rsi_deployment_capacity BEFORE INSERT ON rsi_deployments
-			WHEN (SELECT COUNT(*) FROM rsi_deployments)>=256 BEGIN SELECT RAISE(ABORT,'deployment-capacity'); END;`);
+			WHEN (SELECT COUNT(*) FROM rsi_deployments)>=256 BEGIN SELECT RAISE(ABORT,'deployment-capacity'); END;
+			CREATE TABLE IF NOT EXISTS rsi_business_verdicts(run TEXT PRIMARY KEY,version TEXT NOT NULL,contract TEXT NOT NULL,
+			 outcome TEXT NOT NULL,evidence TEXT NOT NULL,at INTEGER NOT NULL);
+			CREATE TRIGGER IF NOT EXISTS rsi_business_capacity BEFORE INSERT ON rsi_business_verdicts
+			WHEN (SELECT COUNT(*) FROM rsi_business_verdicts)>=10000 BEGIN SELECT RAISE(ABORT,'business-evidence-capacity'); END;`);
 	}
 	private atomic<T>(fn: () => T): T {
 		const name = `coordinator_${randomUUID().replaceAll("-", "")}`;
@@ -101,8 +105,10 @@ export class ImprovementCoordinator {
 		// Verified manifest in this profile's database, never an arbitrary host directory.
 		if (!this.deps.versions.verify(version.id)) throw Error("corrupt-improvement-version");
 		const row = this.deps.db.prepare("SELECT manifest FROM rsi_versions WHERE id=?").get(version.id) as { manifest: string };
-		const manifest = JSON.parse(row.manifest) as CandidateArtifact;
-		return { entry: manifest.entry, files: { ...manifest.files } };
+		try {
+			const manifest = JSON.parse(row.manifest) as CandidateArtifact;
+			return { entry: manifest.entry, files: { ...manifest.files } };
+		} catch { throw Error("corrupt-improvement-manifest"); }
 	}
 	private async improve(issueId: string, reg: Registration, permit: ImprovementPermit): Promise<void> {
 		let baselineLease: VersionLease | undefined;
@@ -155,6 +161,7 @@ export class ImprovementCoordinator {
 	select(input: { family: string; scope: Scope; runId: string }): ImprovementSelection | undefined {
 		const reg = this.registrations.get(this.key(input.family, scopeKey(input.scope)));
 		if (!reg) return undefined;
+		if (this.deps.db.prepare("SELECT 1 FROM rsi_business_verdicts WHERE run=?").get(input.runId)) throw Error("completed-run-id-reused");
 		this.reconcileAuthorization();
 		const lease = this.deps.versions.select({ family: input.family, scopeKey: reg.scopeKey, runId: input.runId,
 			useTrial: this.deps.enabled() && this.deps.control.status().enabled });
@@ -170,7 +177,10 @@ export class ImprovementCoordinator {
 				catch { verdict = { outcome: "unknown", evidenceRefs: [] }; }
 				if (!["passed", "failed", "unknown"].includes(verdict.outcome) || !Array.isArray(verdict.evidenceRefs) || verdict.evidenceRefs.length > 20 || verdict.evidenceRefs.some(x => typeof x !== "string" || !x || x.length > 200) || (verdict.outcome !== "unknown" && !verdict.evidenceRefs.length)) verdict = { outcome: "unknown", evidenceRefs: [] };
 				const deployment = this.deployment(lease.version.id);
-				if (deployment) this.settle(reg, deployment, verdict);
+				this.atomic(() => {
+					this.deps.db.prepare("INSERT INTO rsi_business_verdicts VALUES(?,?,?,?,?,?)").run(input.runId, lease.version.id, reg.contractHash, verdict.outcome, JSON.stringify(verdict.evidenceRefs), Date.now());
+					if (deployment) this.settle(reg, deployment, verdict);
+				});
 				return verdict;
 			} finally { lease.release(); }
 		} };

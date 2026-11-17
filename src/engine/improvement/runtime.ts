@@ -4,6 +4,7 @@ import type { ImprovementStore } from "../../db/improvement-store.js";
 import type { RunFinished, RunObserver, RunStarted } from "../run-lifecycle.js";
 import type { ImprovementControl } from "./control.js";
 import type { ImprovementRunTracker } from "./run-tracker.js";
+import type { ImprovementCoordinator } from "./coordinator.js";
 
 /** Wires opt-in evidence capture to the always-on in-memory process leases. */
 export class ImprovementRuntime implements RunObserver {
@@ -20,10 +21,12 @@ export class ImprovementRuntime implements RunObserver {
 		control: ImprovementControl;
 		runs: ImprovementRunTracker;
 		onIssue?: (id: string) => void;
+		coordinator?: ImprovementCoordinator;
 	}) {
 		this.unsubscribeRuns = deps.runs.subscribe(this);
 		this.unsubscribeConfig = deps.config.subscribe(cfg => {
 			deps.control.setEnabled(cfg.rsi.enabled);
+			try { deps.coordinator?.reconcileAuthorization(); } catch { this.diagnostic("recovery-unavailable"); }
 			if (cfg.rsi.enabled) this.captureActive();
 			this.changed();
 		});
@@ -65,6 +68,11 @@ export class ImprovementRuntime implements RunObserver {
 			}
 			this.changed();
 		} catch { this.diagnostic("terminal-evidence-unavailable"); }
+	}
+	rollback(issueId: string): { ok: boolean; reason?: string } {
+		if (typeof issueId !== "string" || issueId.length > 200) return { ok: false, reason: "invalid-issue" };
+		try { const result = this.deps.coordinator?.rollback(issueId) ?? { ok: false, reason: "recovery-unavailable" }; this.changed(); return result; }
+		catch { this.diagnostic("recovery-unavailable"); return { ok: false, reason: "recovery-unavailable" }; }
 	}
 	status() {
 		let issues: ReturnType<ImprovementStore["list"]> = [];

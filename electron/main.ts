@@ -9,7 +9,7 @@
 import os from "node:os";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, screen, shell } from "electron";
 import { mkdir, readFile, writeFile, copyFile, readdir, rm } from "node:fs/promises";
-import { appendFileSync, existsSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import util from "node:util";
 import { runInstallTeardown } from "./install-cleanup.js";
@@ -58,6 +58,8 @@ import { PromptLab } from "../src/db/prompt-lab.js";
 import { ImprovementBudgetStore } from "../src/db/improvement-budget.js";
 import { ImprovementStore } from "../src/db/improvement-store.js";
 import { ImprovementRuntime } from "../src/engine/improvement/runtime.js";
+import { ImprovementCoordinator } from "../src/engine/improvement/coordinator.js";
+import { VersionBundles } from "../src/engine/improvement/versions.js";
 import { ImprovementControl } from "../src/engine/improvement/control.js";
 import { ImprovementRunTracker } from "../src/engine/improvement/run-tracker.js";
 import { DocumentService } from "../src/documents/document-service.js";
@@ -481,10 +483,13 @@ async function main(): Promise<void> {
 	const db = openDatabase(path.join(userData, "pi-employee.sqlite"), sqliteBinding);
 	const config = new ConfigStore(db);
 	const improvementControl = new ImprovementControl({ storage: new ImprovementBudgetStore(db) });
-	const improvementRuns = new ImprovementRunTracker(count => improvementControl.setForegroundBusy(count > 0));
+	const improvementRuns = new ImprovementRunTracker();
 	const improvementStore = new ImprovementStore(db);
-	const improvementRuntime = new ImprovementRuntime({ config, store: improvementStore, control: improvementControl, runs: improvementRuns });
+	const improvementVersions = new VersionBundles({ db, rootDir: path.join(realpathSync(userData), "improvement-versions") });
+	const improvementCoordinator = new ImprovementCoordinator({ db, store: improvementStore, versions: improvementVersions, control: improvementControl, enabled: () => config.all().rsi.enabled });
+	const improvementRuntime = new ImprovementRuntime({ config, store: improvementStore, control: improvementControl, runs: improvementRuns, coordinator: improvementCoordinator });
 	ipcMain.handle("improvement:status", () => improvementRuntime.status());
+	ipcMain.handle("improvement:rollback", (_event, issueId: string) => improvementRuntime.rollback(issueId));
 	const history = new HistoryStore(db);
 	// CCL ledger (P1 WorkSession wiring): the engine commits work:<id> turns and
 	// assembles their context from it; the work service reads the recovery brief.
@@ -668,6 +673,7 @@ async function main(): Promise<void> {
 		userDataDir: userData,
 		runObserver: improvementRuns,
 		improvementStatus: () => improvementRuntime.status(),
+		improvementRollback: id => improvementRuntime.rollback(id),
 	}, {
 		timeoutMs: (initialCfg.general.requestTimeoutMin || 0) * 60_000,
 		kernel,
@@ -707,6 +713,12 @@ async function main(): Promise<void> {
 		void bounded.finally(() => app.quit());
 	});
 	engine.setComputerService(computer);
+	// Model/foreground work has priority; resident background processes do not starve optimization.
+	const improvementTick = setInterval(() => {
+		improvementControl.setForegroundBusy(!engine.isIdle() || improvementRuns.snapshot().some(run => !run.background));
+		improvementControl.tick();
+	}, 1000);
+	improvementTick.unref();
 	// Run telemetry: the employee's own record of how its turns went (my_stats tool;
 	// later, the input to a self-improvement proposal loop). Pruned at startup,
 	// alongside the other housekeeping sweeps.
@@ -1698,6 +1710,7 @@ ${tailForProgress(decision.text)}`;
 	void startAcp();
 
 	app.on("will-quit", () => {
+		clearInterval(improvementTick);
 		improvementRuntime.dispose();
 		try {
 			widgetServer?.closeAllConnections?.();

@@ -30,6 +30,7 @@ export interface RendererApi {
 	}>;
 	getConfig(): Promise<AppConfig>;
 	getImprovementStatus(): Promise<import("../../src/engine/improvement/runtime").ImprovementStatus>;
+	rollbackImprovement(issueId: string): Promise<{ ok: boolean; reason?: string }>;
 	setConfig(patch: unknown): Promise<AppConfig>;
 	/** Widget listener status: is it actually bound, on which port, and why not. */
 	getWidgetStatus(): Promise<{
