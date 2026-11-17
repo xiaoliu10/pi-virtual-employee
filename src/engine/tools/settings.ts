@@ -208,7 +208,7 @@ export function createManageSettingsTool(deps: SettingsToolDeps): AgentTool {
 			`读取或修改本系统的任意配置项（仅限 IM 单聊；${writeRule}）。` +
 			"action=list 列出全部可配置的根块；action=get 按 path 读单个值（如 general.longTaskProgressMin、kb.local.topK、browser.headless、filesystem.allowedDirs）；" +
 			"action=dump 按 path 列出一个块的全部配置项及当前值（密钥自动打码；不传 path 默认 dump 全部根块的键名概览）；" +
-			"action=set 按 path 写入 value（数值段访问数组元素，如 im.channels.0.enabled）。action=rsi_status 查看持续改进状态；action=rsi_rollback path=<改进记录 id> 回退试用或已应用改进，关闭 RSI 后仍可用，仅管理员单聊。" +
+			"action=set 按 path 写入 value（数值段访问数组元素，如 im.channels.0.enabled）。" +
 			"run_command 同步命令超时用 capabilities.shell.timeoutSec（秒，默认 300，0=不限制）；后台命令时限用 capabilities.shell.backgroundTimeoutSec（默认 0=不限时）；单次轮询等待用 capabilities.shell.pollTimeoutSec（默认 30 秒，0=立即返回，等待结束不杀进程）；模型请求超时用 general.requestTimeoutMin（分钟）。" +
 			(fullAccess
 			? "自主提案后台挖掘：capabilities.autonomousMining.enabled（默认 false）与 capabilities.autonomousMining.intervalHours（默认 4，1-24 小时）；管理员单聊 set enabled=true 开启、false 关闭。"
@@ -221,9 +221,9 @@ export function createManageSettingsTool(deps: SettingsToolDeps): AgentTool {
 				: "注意修改 model 块（供应商/默认模型）有失联风险——配错将无法再通过对话恢复，请谨慎核对。"),
 		parameters: obj({
 			action: union([lit("list"), lit("get"), lit("dump"), lit("set"), lit("rsi_status"), lit("rsi_rollback")], {
-				description: fullAccess
+				description: (fullAccess
 					? "list=列出可配置块；get=读单个值；dump=按块列出全部配置项（敏感值自动打码）；set=写配置（完全访问开启，直接执行）"
-					: "list=列出可配置块；get=读单个值；dump=按块列出全部配置项（敏感值自动打码）；set=写配置（需确认）",
+					: "list=列出可配置块；get=读单个值；dump=按块列出全部配置项（敏感值自动打码）；set=写配置（需确认）") + "；rsi_status=持续改进状态；rsi_rollback=按path中的改进记录id回退，仅管理员单聊，关闭后仍可用",
 			}),
 			path: opt(str({ description: "get/set 必填：点分路径，如 general.maxToolSteps、kb.local.topK、im.channels.0.enabled" })),
 			value: opt(

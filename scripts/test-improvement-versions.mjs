@@ -178,7 +178,7 @@ test('capacity fails closed instead of deleting protected or unknown artifacts',
 
 test('quarantine blocks identical bytes with changed baseline and receipt metadata, including already staged aliases', t => {
  const { bundles } = setup(t); const { stable, candidate } = pair(bundles);
- const changed = manifest({ baselineId: candidate.id, contractHash: 'different', files: { 'src/main.mjs': "console.log('candidate')" } });
+ const changed = manifest({ baselineId: candidate.id, contractHash: 'contract', files: { 'src/main.mjs': "console.log('candidate')" } });
  const alias = bundles.stage(changed);
  bundles.startTrial(trial(candidate, stable)); bundles.rollback(rollback(candidate));
  assert.throws(() => bundles.stage(changed), /invalid-version/);
@@ -188,6 +188,16 @@ test('quarantine blocks identical bytes with changed baseline and receipt metada
  bundles.startTrial(trial(fresh, stable)); bundles.acceptTrial(promotion(fresh));
  const prepared = manifest({ ...changed, baselineId: fresh.id });
  assert.throws(() => bundles.stage(prepared), /invalid-version/);
+});
+
+test('failed candidate bytes do not quarantine independent scope or changed contract',t=>{
+ const {bundles}=setup(t);const {stable,candidate}=pair(bundles);
+ const independent=bundles.stage(manifest({scopeKey:'scope-two',files:{'src/main.mjs':"console.log('candidate')"}}));
+ assert.equal(bundles.registerStable(independent.id),true);
+ bundles.startTrial(trial(candidate,stable));bundles.rollback(rollback(candidate));
+ const selected=bundles.select({...selection('scope-two'),scopeKey:'scope-two'});
+ assert.equal(selected.version.id,independent.id);selected.release();
+ assert.ok(bundles.stage(manifest({contractHash:'new-contract',files:{'src/main.mjs':"console.log('candidate')"}})));
 });
 
 test('unique savepoints permit nested ledger authorization and preserve outer rollback', t => {

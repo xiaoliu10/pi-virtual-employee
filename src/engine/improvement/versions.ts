@@ -89,7 +89,10 @@ export class VersionBundles {
  private contentQuarantined(manifest: VersionManifest): boolean {
   const hash = contentDigest(manifest);
   const rows = this.db.prepare("SELECT manifest FROM rsi_versions WHERE quarantined=1").all() as { manifest: string }[];
-  return rows.some(row => contentDigest(JSON.parse(row.manifest)) === hash);
+  return rows.some(row => {
+  const failed = normalize(JSON.parse(row.manifest));
+  return failed.family === manifest.family && failed.scopeKey === manifest.scopeKey && failed.kind === manifest.kind && failed.entry === manifest.entry && failed.contractHash === manifest.contractHash && failed.environmentHash === manifest.environmentHash && contentDigest(failed) === hash;
+ });
  }
  private blocked(id: string): boolean {
   const row = this.row(id);
@@ -198,7 +201,9 @@ export class VersionBundles {
    } else if (p.stable === input.expectedVersionId) {
     if (p.trial) return { ok: false, reason: "resolve-trial-first" };
     if (!p.previous || this.blocked(p.previous) || !this.verify(p.previous)) return { ok: false, reason: "no-verified-predecessor" };
-    this.db.prepare("UPDATE rsi_version_pointers SET stable=previous,previous=NULL WHERE family=? AND scope=?").run(input.family, input.scopeKey);
+    const ancestor = this.get(p.previous)?.baselineId;
+    const prior = ancestor && !this.blocked(ancestor) && this.verify(ancestor) ? ancestor : null;
+    this.db.prepare("UPDATE rsi_version_pointers SET stable=previous,previous=? WHERE family=? AND scope=?").run(prior, input.family, input.scopeKey);
    } else return { ok: false, reason: "stale-version" };
    this.markQuarantined(input.expectedVersionId); return { ok: true };
   });

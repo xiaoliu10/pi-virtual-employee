@@ -99,6 +99,57 @@ test('corrupt promoted bytes recover verified predecessor before a new selection
  next.complete('verified');pinned.complete('unknown');
 });
 
+test('unchanged rejected candidate cannot quarantine stable fallback',async t=>{
+ const f=setup(t,{produce:async({baseline})=>baseline,evaluate:async()=>({passed:false,criticalFailures:1,evidenceRefs:['bad'],metrics:{}})});
+ const {issueId}=observe(f);await idle(f);assert.equal(f.store.get(issueId).status,'cancelled');
+ assert.equal(f.versions.list().length,1);const next=select(f,'unchanged');assert.ok(next);next.complete('verified');
+});
+
+test('changed contract after restart cannot select old approved stable',async t=>{
+ const f=setup(t);observe(f);await idle(f);select(f,'trial').complete('verified');
+ const restarted=new ImprovementCoordinator({db:f.db,store:f.store,versions:f.versions,control:f.control,enabled:()=>true});
+ restarted.register({...f.adapter,contract:{...f.adapter.contract,cases:[{expected:'new invariant'}]}});
+ assert.equal(restarted.select({family:'report',scope,runId:'changed-contract'}),undefined);
+ assert.equal(f.db.prepare('SELECT COUNT(*) n FROM rsi_version_pins').get().n,0);
+});
+
+test('failed settlement retains durable verdict and pin; retries settlement without business replay',async t=>{
+ let verifies=0;const f=setup(t,{verifyBusiness:()=>{verifies++;return{outcome:'passed',evidenceRefs:['checked']};}});
+ const {issueId}=observe(f);await idle(f);const run=select(f,'retry-settlement');
+ f.db.exec("CREATE TRIGGER fail_pointer BEFORE UPDATE ON rsi_version_pointers BEGIN SELECT RAISE(ABORT,'pointer failure'); END");
+ assert.throws(()=>run.complete('verified'),/pointer failure/);
+ assert.equal(f.store.get(issueId).status,'trial');assert.equal(f.db.prepare('SELECT outcome FROM rsi_business_verdicts WHERE run=?').get('retry-settlement').outcome,'passed');
+ assert.ok(f.db.prepare('SELECT 1 FROM rsi_version_pins WHERE run=?').get('retry-settlement'));
+ f.db.exec('DROP TRIGGER fail_pointer');run.complete('different-input-ignored');
+ assert.equal(verifies,1);assert.equal(f.store.get(issueId).status,'promoted');
+ assert.equal(f.db.prepare('SELECT COUNT(*) n FROM rsi_version_pins').get().n,0);
+});
+
+for(const promoteSecond of [false,true]) test('late failed ancestor unwinds dependent '+(promoteSecond?'promotion':'trial'),async t=>{
+ const f=setup(t);const original=select(f,'original');const baselineId=original.lease.version.id;original.complete('verified');
+ const first=observe(f);await idle(f);select(f,'first').complete('verified');const late=select(f,'late');
+ f.adapter.produce=async()=>artifact('second-candidate');
+ const second=f.coordinator.observe({family:'report',scope,problemKey:'second',title:'second issue',evidenceRef:'run:second'});
+ await idle(f);assert.equal(f.store.get(second.issueId).status,'trial');
+ if(promoteSecond)select(f,'second').complete('verified');
+ late.complete('wrong');assert.equal(f.store.get(first.issueId).status,'rolled-back');assert.equal(f.store.get(second.issueId).status,'rolled-back');
+ assert.equal(f.db.prepare('SELECT outcome FROM rsi_business_verdicts WHERE run=?').get('late').outcome,'failed');
+ const recovered=select(f,'recovered-ancestor');assert.equal(recovered.lease.version.id,baselineId);recovered.complete('verified');
+});
+
+for(const interrupted of ['diagnosed','candidate','evaluating']) test('restart requeues interrupted '+interrupted+' without replaying business',async t=>{
+ const f=setup(t);f.control.setForegroundBusy(true);const {issueId}=observe(f);
+ f.store.transition(issueId,{from:'observed',to:'diagnosed',reason:'before crash'});
+ if(interrupted!=='diagnosed')f.store.transition(issueId,{from:'diagnosed',to:'candidate',reason:'before crash'});
+ if(interrupted==='evaluating')f.store.transition(issueId,{from:'candidate',to:'evaluating',reason:'before crash'});
+ const control=new ImprovementControl();control.setEnabled(true);t.after(()=>control.dispose());
+ const restarted=new ImprovementCoordinator({db:f.db,store:f.store,versions:f.versions,control,enabled:()=>true});
+ restarted.register(f.adapter);assert.equal(f.store.get(issueId).status,'observed');
+ const observed=restarted.observe({family:'report',scope,problemKey:'missing-result',title:'Missing result',evidenceRef:'run:after'});
+ assert.equal(observed.issueId,issueId);await idle({control});assert.equal(f.store.get(issueId).status,'trial');
+ assert.ok(f.store.events(issueId).some(e=>e.reason.includes('interrupted-predeployment')));
+});
+
 test('frozen contract unaffected by caller mutation or producer mutation',async t=>{
  let observed;const f=setup(t,{evaluate:async({contract})=>{observed=contract;return{passed:true,criticalFailures:0,evidenceRefs:['fixture:ok'],metrics:{}};}});
  f.adapter.contract.cases[0].expected='tampered';observe(f);await idle(f);

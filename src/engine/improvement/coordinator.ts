@@ -54,6 +54,7 @@ function snapshot<T>(value: T): T { return structuredClone(value); }
 /** Coordinates only trusted registered recipes. Unregistered scripts remain diagnostic-only. */
 export class ImprovementCoordinator {
 	private registrations = new Map<string, Registration>();
+	private activeIssues = new Set<string>();
 	constructor(private readonly deps: { db: DB; store: ImprovementStore; versions: VersionBundles; control: ImprovementControl; enabled: () => boolean }) {
 		deps.db.exec(`CREATE TABLE IF NOT EXISTS rsi_deployments(
 			issue TEXT PRIMARY KEY,candidate TEXT NOT NULL,receipt TEXT NOT NULL,version TEXT NOT NULL UNIQUE,
@@ -88,6 +89,16 @@ export class ImprovementCoordinator {
 		const version = this.deps.versions.stage({ ...snapshot(adapter.baseline), family: contract.family, kind: contract.targetKind, scopeKey: key, contractHash: registration.contractHash, environmentHash: contract.environmentHash });
 		this.deps.versions.registerStable(version.id);
 		this.registrations.set(this.key(contract.family, key), registration);
+		this.recoverInterrupted(registration);
+	}
+	private recoverInterrupted(reg: Registration): void {
+		// Only predeployment work can be retried. Business processes and unknown pins are untouched.
+		for (const state of ["diagnosed", "candidate", "evaluating"] as const) {
+			for (const issue of this.deps.store.list({ state, scope: reg.contract.scope, limit: 200 })) {
+				if (this.activeIssues.has(issue.id) || this.deps.db.prepare("SELECT 1 FROM rsi_deployments WHERE issue=?").get(issue.id)) continue;
+				this.deps.store.transition(issue.id, { from: state, to: "observed", reason: "interrupted-predeployment-new-budgeted-attempt-required" });
+			}
+		}
 	}
 	/** Natural evidence event, already scoped by the trusted caller. */
 	observe(input: { family: string; scope: Scope; evidenceRef: string; problemKey: string; title: string }): { issueId?: string; reason?: string } {
@@ -120,6 +131,7 @@ export class ImprovementCoordinator {
 	private async improve(issueId: string, reg: Registration, permit: ImprovementPermit): Promise<void> {
 		let baselineLease: VersionLease | undefined;
 		let candidateVersion: VersionInfo | undefined;
+		this.activeIssues.add(issueId);
 		try {
 			if (!permit.current() || !this.current(reg, permit.generation)) return;
 			this.move(issueId, "observed", "diagnosed", "registered-contract-frozen-before-generation");
@@ -130,6 +142,7 @@ export class ImprovementCoordinator {
 			if (!permit.current() || !this.current(reg, permit.generation)) throw Error("authorization-expired");
 			if (!produced) throw Error("no-supported-candidate");
 			const candidate = snapshot(produced);
+			if (improvementHash(candidate) === improvementHash(baseline)) throw Error("unchanged-candidate");
 			candidateVersion = this.deps.versions.stage({ ...candidate, family: reg.contract.family, kind: reg.contract.targetKind, baselineId: baselineLease.version.id,
 				scopeKey: reg.scopeKey, contractHash: reg.contractHash, environmentHash: reg.contract.environmentHash });
 			this.move(issueId, "diagnosed", "candidate", "bounded-candidate-staged");
@@ -161,7 +174,7 @@ export class ImprovementCoordinator {
 				this.deps.store.transition(issueId, { from: issue.status, to: "cancelled", reason: permit.current() ? "candidate-unavailable-or-validation-failed" : "authorization-expired" });
 			}
 			throw error;
-		} finally { baselineLease?.release(); }
+		} finally { this.activeIssues.delete(issueId); baselineLease?.release(); }
 	}
 	private deployment(versionId: string): Deployment | undefined {
 		return this.deps.db.prepare("SELECT * FROM rsi_deployments WHERE version=?").get(versionId) as Deployment | undefined;
@@ -181,23 +194,25 @@ export class ImprovementCoordinator {
 		const lease = this.deps.versions.select({ family: input.family, scopeKey: reg.scopeKey, runId: input.runId,
 			useTrial: this.deps.enabled() && this.deps.control.status().enabled });
 		if (!lease) return undefined;
-		if (lease.version.environmentHash !== reg.contract.environmentHash) { lease.release(); return undefined; }
+		if (lease.version.environmentHash !== reg.contract.environmentHash || lease.version.contractHash !== reg.contractHash || lease.version.kind !== reg.contract.targetKind) { lease.release(); return undefined; }
 		let completed = false;
+		let verdict: BusinessVerdict | undefined;
 		return { lease, complete: evidence => {
 			if (completed) return { outcome: "unknown", evidenceRefs: [] };
-			completed = true;
-			try {
-				let verdict: BusinessVerdict;
+			if (!verdict) {
 				try { verdict = reg.adapter.verifyBusiness({ version: lease.version, evidence, contract: snapshot(reg.contract) }); }
 				catch { verdict = { outcome: "unknown", evidenceRefs: [] }; }
-				if (!["passed", "failed", "unknown"].includes(verdict.outcome) || !Array.isArray(verdict.evidenceRefs) || verdict.evidenceRefs.length > 20 || verdict.evidenceRefs.some(x => typeof x !== "string" || !x || x.length > 200) || (verdict.outcome !== "unknown" && !verdict.evidenceRefs.length)) verdict = { outcome: "unknown", evidenceRefs: [] };
-				const deployment = this.deployment(lease.version.id);
-				this.atomic(() => {
-					this.deps.db.prepare("INSERT INTO rsi_business_verdicts VALUES(?,?,?,?,?,?)").run(input.runId, lease.version.id, reg.contractHash, verdict.outcome, JSON.stringify(verdict.evidenceRefs), Date.now());
-					if (deployment) this.settle(reg, deployment, verdict);
-				});
-				return verdict;
-			} finally { lease.release(); }
+				if (!verdict || !["passed", "failed", "unknown"].includes(verdict.outcome) || !Array.isArray(verdict.evidenceRefs) || verdict.evidenceRefs.length > 20 || verdict.evidenceRefs.some(x => typeof x !== "string" || !x || x.length > 200) || (verdict.outcome !== "unknown" && !verdict.evidenceRefs.length)) verdict = { outcome: "unknown", evidenceRefs: [] };
+				verdict = snapshot(verdict);
+			}
+			// Persist the independent verdict before recovery; a failed pointer update must not erase evidence.
+			this.deps.db.prepare("INSERT OR IGNORE INTO rsi_business_verdicts VALUES(?,?,?,?,?,?)").run(input.runId, lease.version.id, reg.contractHash, verdict.outcome, JSON.stringify(verdict.evidenceRefs), Date.now());
+			const deployment = this.deployment(lease.version.id);
+			if (deployment) this.settle(reg, deployment, verdict);
+			// On failure the pin and captured verdict remain for settlement retry, never business replay.
+			lease.release();
+			completed = true;
+			return verdict;
 		} };
 	}
 	private settle(reg: Registration, d: Deployment, verdict: BusinessVerdict): void {
@@ -206,9 +221,8 @@ export class ImprovementCoordinator {
 			if (!issue || !["trial", "promoted"].includes(issue.status)) return;
 			if (verdict.outcome !== "passed" || (issue.status === "trial" && !this.current(reg, d.generation))) {
 				// Unknown effects are quarantined for reconciliation. Never replay business writes.
-				const result = this.deps.versions.rollback({ family: d.family, scopeKey: d.scope, expectedVersionId: d.version });
+				const result = this.recoverDeployment(d, verdict.outcome === "failed" ? "business-verification-failed" : verdict.outcome === "unknown" ? "business-effects-unknown-no-replay" : "authorization-expired");
 				if (!result.ok) throw Error(`protective-rollback-${result.reason}`);
-				this.move(d.issue, issue.status, "rolled-back", verdict.outcome === "failed" ? "business-verification-failed" : verdict.outcome === "unknown" ? "business-effects-unknown-no-replay" : "authorization-expired");
 				return;
 			}
 			if (issue.status === "promoted") return;
@@ -236,15 +250,40 @@ export class ImprovementCoordinator {
 			if (!reg || !this.current(reg, d.generation) || reg.contractHash !== d.contract) this.rollback(d.issue);
 		}
 	}
+	private recoverDeployment(d: Deployment, reason: string): { ok: boolean; reason?: string } {
+		// Unwind current descendants before their failed ancestor. Old in-flight pins stay fixed.
+		for (let remaining = 256; remaining > 0; remaining--) {
+			const all = this.deps.versions.list({ family: d.family, scopeKey: d.scope, limit: 256 });
+			const descendsFromFailed = (id: string): boolean => {
+				const seen = new Set<string>();
+				for (let version = this.deps.versions.get(id); version && !seen.has(version.id); version = version.baselineId ? this.deps.versions.get(version.baselineId) : undefined) {
+					if (version.id === d.version) return true; seen.add(version.id);
+				}
+				return false;
+			};
+			const target = all.find(v => v.roles.includes("trial") && descendsFromFailed(v.id)) ?? all.find(v => v.roles.includes("stable") && descendsFromFailed(v.id));
+			if (!target) {
+				this.deps.versions.markQuarantined(d.version);
+				const issue = this.deps.store.get(d.issue);
+				if (issue && (issue.status === "trial" || issue.status === "promoted")) this.move(d.issue, issue.status, "rolled-back", reason);
+				return { ok: true };
+			}
+			const result = this.deps.versions.rollback({ family: d.family, scopeKey: d.scope, expectedVersionId: target.id });
+			if (!result.ok) return result;
+			const deployment = this.deployment(target.id);
+			const issue = deployment && this.deps.store.get(deployment.issue);
+			if (deployment && issue && (issue.status === "trial" || issue.status === "promoted")) this.move(deployment.issue, issue.status, "rolled-back", target.id === d.version ? reason : "failed-baseline-dependent-deployment");
+			if (target.id === d.version) return { ok: true };
+		}
+		return { ok: false, reason: "recovery-depth-exceeded" };
+	}
 	/** Admin or protective recovery entry; safe while optimization is disabled. */
 	rollback(issueId: string): { ok: boolean; reason?: string } {
 		return this.atomic(() => {
 			const d = this.deps.db.prepare("SELECT * FROM rsi_deployments WHERE issue=?").get(issueId) as Deployment | undefined;
 			const issue = this.deps.store.get(issueId);
 			if (!d || !issue || !["trial", "promoted"].includes(issue.status)) return { ok: false, reason: "no-current-deployment" };
-			const result = this.deps.versions.rollback({ family: d.family, scopeKey: d.scope, expectedVersionId: d.version });
-			if (result.ok) this.move(issueId, issue.status, "rolled-back", "protective-or-administrator-rollback");
-			return result;
+			return this.recoverDeployment(d, "protective-or-administrator-rollback");
 		});
 	}
 }

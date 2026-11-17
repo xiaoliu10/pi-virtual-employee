@@ -100,9 +100,9 @@ export const IMPROVEMENT_LIMITS = {
 /** 状态机唯一真相：只有这里声明过的边可以走。 */
 export const ISSUE_TRANSITIONS: Readonly<Record<IssueState, readonly IssueState[]>> = {
 	observed: ["diagnosed", "cancelled"],
-	diagnosed: ["candidate", "cancelled"],
-	candidate: ["evaluating", "cancelled"],
-	evaluating: ["eligible", "rejected", "quarantined", "cancelled"],
+	diagnosed: ["candidate", "cancelled", "observed"],
+	candidate: ["evaluating", "cancelled", "observed"],
+	evaluating: ["eligible", "rejected", "quarantined", "cancelled", "observed"],
 	eligible: ["trial", "cancelled"],
 	trial: ["promoted", "quarantined", "rolled-back", "cancelled"],
 	// 晋升后仍可补救性回滚（回滚的是改动本身，不是历史）。
