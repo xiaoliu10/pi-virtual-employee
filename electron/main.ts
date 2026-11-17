@@ -55,6 +55,8 @@ import { buildSkillReviewPrompt, isNoNewSkillReply } from "../src/engine/skills/
 import { TelemetryStore } from "../src/db/telemetry-store.js";
 import { ProposalStore } from "../src/engine/proposals.js";
 import { PromptLab } from "../src/db/prompt-lab.js";
+import { ImprovementControl } from "../src/engine/improvement/control.js";
+import { ImprovementRunTracker } from "../src/engine/improvement/run-tracker.js";
 import { DocumentService } from "../src/documents/document-service.js";
 import { FileSystemService } from "../src/filesystem/filesystem-service.js";
 import { ArtifactStore } from "../src/db/artifact-store.js";
@@ -475,6 +477,9 @@ async function main(): Promise<void> {
 		: undefined;
 	const db = openDatabase(path.join(userData, "pi-employee.sqlite"), sqliteBinding);
 	const config = new ConfigStore(db);
+	const improvementControl = new ImprovementControl();
+	const improvementRuns = new ImprovementRunTracker(count => improvementControl.setForegroundBusy(count > 0));
+	const unsubscribeImprovementConfig = config.subscribe(cfg => improvementControl.setEnabled(cfg.rsi.enabled));
 	const history = new HistoryStore(db);
 	// CCL ledger (P1 WorkSession wiring): the engine commits work:<id> turns and
 	// assembles their context from it; the work service reads the recovery brief.
@@ -606,6 +611,7 @@ async function main(): Promise<void> {
 	await applyPendingImport({ db, config, knowledge, skillsDir: userSkillsDir });
 
 	const initialCfg = config.all();
+	improvementControl.setEnabled(initialCfg.rsi.enabled);
 
 	// Kernel migration gray switch (docs/design/ve-pi-session-migration.md §12):
 	// "pi-session" needs the pi runtime installed+verified before the engine
@@ -653,8 +659,9 @@ async function main(): Promise<void> {
 		userSkillsDir,
 		shellAuditLogPath: path.join(userData, "logs", "shell-audit.log"),
 		proposalsDir,
-		// run_script writes its parameter files here (script-params/<stem>/params.json).
+		// Every run keeps its own parameter file through actual process completion.
 		userDataDir: userData,
+		runObserver: improvementRuns,
 	}, {
 		timeoutMs: (initialCfg.general.requestTimeoutMin || 0) * 60_000,
 		kernel,
@@ -1685,6 +1692,8 @@ ${tailForProgress(decision.text)}`;
 	void startAcp();
 
 	app.on("will-quit", () => {
+		unsubscribeImprovementConfig();
+		improvementControl.dispose();
 		try {
 			widgetServer?.closeAllConnections?.();
 			widgetServer?.close();

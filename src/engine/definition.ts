@@ -14,6 +14,7 @@ import type { ReportService } from "../reports/report-service.js";
 import type { DownloadService } from "../downloads/download-service.js";
 import type { SkillWriter } from "./skills/skill-writer.js";
 import type { ConfigStore } from "../db/config-store.js";
+import type { RunObserver } from "./run-lifecycle.js";
 import type { WorkItemStore } from "../db/work-item-store.js";
 import { createWorkTools } from "./tools/work.js";
 import { stopBackgroundProcesses } from "./tools/shell.js";
@@ -135,6 +136,8 @@ export interface ToolSetOptions {
 	shellAuditLogPath?: string;
 	/** Profile user-data dir; `run_script` writes parameter files under it. */
 	userDataDir?: string;
+	/** Actual shell lifetime events, including background completion. */
+	runObserver?: RunObserver;
 	/**
 	 * Resolves the current turn's channel file-sender for a conversation (set by
 	 * the engine from the inbound context), or undefined when the channel can't
@@ -440,6 +443,7 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 		onConfigChanged: options.onConfigChanged,
 		conversationId: options.conversationId,
 		auditLogPath: options.shellAuditLogPath,
+		runObserver: options.runObserver,
 		// Process-hygiene contract ledger lives in the profile dir (same root the
 		// engine already hands to run_script for its parameter files).
 		processContractsPath: options.userDataDir ? join(options.userDataDir, "process-contracts.json") : undefined,

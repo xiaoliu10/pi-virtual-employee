@@ -10,8 +10,30 @@ after(() => rm(dir, { recursive: true, force: true }));
 const file = join(dir, 'control.mjs');
 await build({ entryPoints: [join(root, 'src/engine/improvement/control.ts')], outfile: file, bundle: true, platform: 'node', format: 'esm' });
 const { ImprovementControl } = await import(pathToFileURL(file).href);
+const trackerFile = join(dir, 'tracker.mjs');
+await build({ entryPoints: [join(root, 'src/engine/improvement/run-tracker.ts')], outfile: trackerFile, bundle: true, platform: 'node', format: 'esm' });
+const { ImprovementRunTracker } = await import(pathToFileURL(trackerFile).href);
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function deferred() { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; }
+
+test('memory leases survive opt-out and expose active runs when tracking is later enabled', () => {
+  let active = -1;
+  const tracker = new ImprovementRunTracker(count => { active = count; });
+  const start = { runId: 'run', processSessionId: 'process', conversationId: 'dt:test', startedAt: 1, background: true, scriptPath: '/tmp/task.py', versionId: 'stable' };
+  tracker.started(start); start.versionId = 'mutated';
+  assert.equal(active, 1); assert.equal(tracker.isVersionActive('stable'), true);
+  assert.equal(tracker.isPathActive('/tmp/task.py'), true);
+  const snapshot = tracker.snapshot(); snapshot[0].versionId = 'other';
+  assert.equal(tracker.snapshot()[0].versionId, 'stable');
+  let finished = 0;
+  tracker.subscribe({ started() { throw Error('observer'); }, finished() { throw Error('observer'); } });
+  tracker.subscribe({ started() {}, finished(event) { finished++; assert.equal(event.versionId, 'stable'); } });
+  tracker.finished({ ...start, processSessionId: 'wrong', endedAt: 2, durationMs: 1, status: 'exited', code: 0, outcome: 'succeeded' });
+  assert.equal(tracker.count(), 1);
+  const terminal = { ...start, endedAt: 2, durationMs: 1, status: 'exited', code: 0, outcome: 'succeeded' };
+  tracker.finished(terminal); tracker.finished(terminal);
+  assert.equal(finished, 1); assert.equal(active, 0); assert.equal(tracker.isVersionActive('stable'), false);
+});
 
 test('default disabled runs nothing and foreground work delays queued optimization', async t => {
   const c = new ImprovementControl(); t.after(() => c.dispose());
