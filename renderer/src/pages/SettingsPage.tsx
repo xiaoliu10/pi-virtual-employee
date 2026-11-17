@@ -692,6 +692,8 @@ export function SettingsPage({ config, onChange, updater, onClose }: SettingsPag
 	const selectedChannel = draft?.im.channels.find((c) => c.id === selectedChId) ?? null;
 	const setGeneral = (patch: Partial<AppConfig["general"]>) =>
 		setDraft((value) => value ? { ...value, general: { ...value.general, ...patch } } : value);
+	const setScriptEfficiency = (enabled: boolean) =>
+		setDraft((value) => value ? { ...value, rsi: { ...value.rsi, scriptEfficiency: { ...value.rsi.scriptEfficiency, enabled } } } : value);
 	const setIdentity = (patch: Partial<AppConfig["identity"]>) =>
 		setDraft((value) => value ? { ...value, identity: { ...value.identity, ...patch } } : value);
 	const setPrompt = (patch: Partial<AppConfig["prompt"]>) =>
@@ -1273,6 +1275,11 @@ export function SettingsPage({ config, onChange, updater, onClose }: SettingsPag
 											<label className="flex cursor-pointer items-center justify-between rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm">
 												<div><div className="text-sm font-medium text-slate-800">开机自动启动</div><div className="mt-1 text-xs text-slate-400">登录系统时自动启动虚拟员工。</div></div>
 												<input type="checkbox" checked={draft.general.autostart} onChange={(event) => setGeneral({ autostart: event.target.checked })} className="h-5 w-5 accent-blue-500" />
+											</label>
+
+											<label className="flex cursor-pointer items-center justify-between rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm">
+												<div><div className="text-sm font-medium text-slate-800">脚本自动优化（RSI）</div><div className="mt-1 text-xs text-slate-400">默认关闭，保存后生效。开启后自动分析、验证并应用，验证失败保留旧版本，可回滚；关闭后停止新优化并丢弃未应用候选，不影响运行中任务。</div></div>
+												<input type="checkbox" checked={draft.rsi.scriptEfficiency.enabled} onChange={(event) => setScriptEfficiency(event.target.checked)} className="h-5 w-5 shrink-0 accent-blue-500" />
 											</label>
 
 											<Field label="无人值守自动更新" hint="仅 Windows 打包版生效。完全自动=发现新版本自动下载并在空闲时重启安装；仅下载=自动下载但不自动安装，等管理员确认（适合自动安装会卡死的机器）；关闭=仅提示。管理员也可在对话中通过 manage_update 切换。">
