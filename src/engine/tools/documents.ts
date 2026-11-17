@@ -30,6 +30,7 @@ export function createDocumentTools(
 	documents: DocumentService,
 	conversationId: string,
 	resolveFileSender?: FileSenderResolver,
+	catalogPresentation?: { render(conversationId: string, rows: import("../../db/resource-store.js").Resource[]): string | undefined },
 ): AgentTool[] {
 	const list: AgentTool = {
 		name: "list_documents",
@@ -49,6 +50,7 @@ export function createDocumentTools(
 					details: { matched: false },
 				};
 			}
+			const improved = catalogPresentation?.render(conversationId, rows);
 			const lines = rows.map((r, i) => {
 				const meta = [
 					r.kind === "link" ? "在线文档" : "文件",
@@ -60,7 +62,7 @@ export function createDocumentTools(
 				return `${i + 1}. [id=${r.id}] 「${r.name}」 ${meta}${r.description ? `\n   ${r.description}` : ""}`;
 			});
 			return {
-				content: [{ type: "text", text: lines.join("\n") }],
+				content: [{ type: "text", text: improved ?? lines.join("\n") }],
 				details: {
 					matched: true,
 					count: rows.length,

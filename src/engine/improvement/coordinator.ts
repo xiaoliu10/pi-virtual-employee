@@ -218,6 +218,15 @@ export class ImprovementCoordinator {
 			this.move(d.issue, "trial", "promoted", "natural-task-business-evidence-verified");
 		});
 	}
+	status() {
+		const rows = this.deps.db.prepare("SELECT * FROM rsi_deployments ORDER BY rowid DESC LIMIT 50").all() as Deployment[];
+		return rows.map(d => {
+			const counts = this.deps.db.prepare("SELECT outcome,COUNT(*) AS n FROM rsi_business_verdicts WHERE version=? GROUP BY outcome").all(d.version) as { outcome: string; n: number }[];
+			const receipt = this.deps.store.getEvaluation(d.receipt);
+			return { issueId: d.issue, versionId: d.version, baselineId: d.baseline, receiptId: d.receipt, state: this.deps.store.get(d.issue)?.status ?? "unknown",
+				naturalSamples: Object.fromEntries(counts.map(c => [c.outcome, Number(c.n)])), offlineMetrics: receipt?.metrics ?? {}, evidenceRefs: receipt?.evidence_refs ?? [] };
+		});
+	}
 	/** On disable/restart invalidate pending trials, while existing run pins stay intact. */
 	reconcileAuthorization(): void {
 		const rows = this.deps.db.prepare("SELECT * FROM rsi_deployments LIMIT 256").all() as Deployment[];

@@ -7,10 +7,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const temp = await realpath(await mkdtemp(join(tmpdir(), 'rsi-catalog-test-')));
+const temp = await realpath(await mkdtemp(join(root, 'node_modules/.rsi-catalog-test-')));
 after(() => rm(temp, { recursive: true, force: true }));
-await build({ stdin: { contents: `export * from './src/engine/improvement/catalog-adapter.ts'; export * from './src/engine/improvement/coordinator.ts'; export * from './src/engine/improvement/control.ts'; export * from './src/engine/improvement/versions.ts'; export * from './src/db/improvement-store.ts';`, resolveDir: root, loader: 'ts' }, outfile: join(temp, 'bundle.mjs'), bundle: true, platform: 'node', format: 'esm', packages: 'external' });
-const { createCatalogImprovementHook, ImprovementCoordinator, ImprovementControl, VersionBundles, ImprovementStore } = await import(pathToFileURL(join(temp, 'bundle.mjs')));
+await build({ stdin: { contents: `export * from './src/engine/improvement/catalog-adapter.ts'; export * from './src/engine/improvement/coordinator.ts'; export * from './src/engine/improvement/control.ts'; export * from './src/engine/improvement/versions.ts'; export * from './src/db/improvement-store.ts'; export {buildTools} from './src/engine/definition.ts'; export {ConfigStore} from './src/db/config-store.ts';`, resolveDir: root, loader: 'ts' }, outfile: join(temp, 'bundle.mjs'), bundle: true, platform: 'node', format: 'esm', packages: 'external' });
+const { createCatalogImprovementHook, ImprovementCoordinator, ImprovementControl, VersionBundles, ImprovementStore, buildTools, ConfigStore } = await import(pathToFileURL(join(temp, 'bundle.mjs')));
 const rows = Array.from({ length: 24 }, (_, i) => ({ id: 'duplicate"\n', name: `中文\\\n\u0000${i}`, kind: i % 2 ? 'link' : 'file', partners: ['a/b', '"\n', '', '中文'], scenario: i % 2 ? null : '', description: i % 2 ? '大"\n'.repeat(100) : null, url: 'test-key', filePath: 'test-key', tags: ['test-key'], createdAt: 1, updatedAt: 2 }));
 const expected = input => input.map(r => [r.id, r.name, r.kind, r.partners, r.scenario, r.description]);
 const candidate = text => ({ entry: 'catalog-policy.json', files: { 'catalog-policy.json': text } });
@@ -107,6 +107,18 @@ test('selected policy errors complete unknown once; frozen snapshot survives cal
  assert.equal(hook.render('snapshot', input), undefined);
  assert.equal(completions, 2); assert.equal(verdict.outcome, 'unknown');
 });
+test('registered document tool reaches scoped trial and preserves typed metadata without duplicate query',async t=>{
+ const s=setup(t);s.db.exec('CREATE TABLE config(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
+ const config=new ConfigStore(s.db);config.replaceAll({security:{adminStaffIds:['test-admin']}});
+ let queries=0;const tools=buildTools({config,conversationId:'dt:catalog',resolveActor:()=>({senderId:'test-admin',channel:'dingtalk',chatType:'single',text:'列出文档'}),
+  documentsEnabled:true,kbEnabled:false,learnEnabled:false,documents:{search(){queries++;return rows;}},catalogPresentation:s.hook()});
+ const tool=tools.find(t=>t.name==='list_documents');assert.ok(tool);s.enable(true);
+ const baseline=await tool.execute('first',{});assert.ok(baseline.content[0].text.includes('[id='));await idle(s.control);
+ const trial=await tool.execute('second',{});assert.deepEqual(JSON.parse(trial.content[0].text).rows,expected(rows));
+ assert.equal(queries,2);assert.equal(s.store.list()[0].status,'promoted');
+ assert.equal(s.coordinator.status()[0].naturalSamples.passed,1);
+});
+
 test('fewer than four rows registers baseline without observing opportunities', t => {
  const s = setup(t), hook = s.hook(); s.enable(true);
  assert.equal(hook.render('small', rows.slice(0, 3)), undefined);

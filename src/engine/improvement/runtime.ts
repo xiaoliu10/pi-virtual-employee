@@ -93,13 +93,15 @@ export class ImprovementRuntime implements RunObserver {
 	status() {
 		let issues: ReturnType<ImprovementStore["list"]> = [];
 		let runs: ReturnType<ImprovementStore["listRuns"]> = [];
+		let deployments: ReturnType<ImprovementCoordinator["status"]> = [];
+		try { deployments = this.deps.coordinator?.status() ?? []; } catch { this.diagnostics = [...new Set([...this.diagnostics, "history-unavailable"])].slice(-8); }
 		try { issues = this.deps.store.list({ limit: 50 }); runs = this.deps.store.listRuns({ limit: 20 }); }
 		catch { this.diagnostics = [...new Set([...this.diagnostics, "history-unavailable"])].slice(-8); }
 		return {
 			...this.deps.control.status(), configuredEnabled: this.enabled(), activeRuns: this.deps.runs.count(),
-			lastActivityAt: this.lastActivityAt, diagnostics: [...this.diagnostics],
+			lastActivityAt: this.lastActivityAt, diagnostics: [...this.diagnostics], deployments,
 			issues: issues.map(row => ({ id: row.id, title: row.title, dimension: row.dimension, targetKind: row.target_kind,
-				state: row.status, detections: row.repeat_count, evidenceRefs: row.evidence_refs, updatedAt: row.updated_at })),
+				state: row.status, reason: this.deps.store.events(row.id)[0]?.reason, detections: row.repeat_count, evidenceRefs: row.evidence_refs, updatedAt: row.updated_at })),
 			runs: runs.map(row => ({ runId: row.run_id, status: row.status ?? "running", outcome: row.outcome,
 				businessOutcome: row.business_outcome, startedAt: row.started_at, endedAt: row.ended_at, durationMs: row.duration_ms })),
 		};
