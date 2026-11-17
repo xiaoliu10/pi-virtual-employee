@@ -248,8 +248,8 @@ export function createPromptLabTool(deps: PromptLabDeps): AgentTool {
 				if (!p.variantId) return refuse("apply 必须指定已评测的 variantId，请先 action=run。");
 				let record;
 				try {
-					record = deps.lab.apply({ variantId: p.variantId, reason: p.reason ?? "（未记录理由）", runner,
-						write: (t) => { deps.config.update({ prompt: { rules: t } }); } });
+					record = deps.config.transaction(() => deps.lab.apply({ variantId: p.variantId!, reason: p.reason ?? "（未记录理由）", runner,
+						write: (t) => { deps.config.update({ prompt: { rules: t } }); } }));
 				} catch (err) { return refuse(err instanceof Error ? err.message : String(err)); }
 				deps.onConfigChanged();
 				return {
@@ -268,9 +268,9 @@ export function createPromptLabTool(deps: PromptLabDeps): AgentTool {
 				const id = (p.id ?? "").trim();
 				if (!id) return refuse("缺少 id：请给出要回滚的历史记录 id（可用 action=history 查看）。");
 				try {
-					const done = deps.lab.rollback(id, (t) => {
+					const done = deps.config.transaction(() => deps.lab.rollback(id, (t) => {
 						deps.config.update({ prompt: { rules: t } });
-					}, runner.currentRules);
+					}, runner.currentRules));
 					deps.onConfigChanged();
 					if (!done) return refuse(`未找到历史记录 ${id}。`);
 					return {

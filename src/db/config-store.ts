@@ -1226,6 +1226,8 @@ export function normalizeRsi(value: unknown): AppConfig["rsi"] {
 export class ConfigStore {
 	private readonly listeners = new Set<(config: AppConfig) => void>();
 	private changeRevision = 0;
+	private deferredNotification?: AppConfig;
+	private deferringNotifications = false;
 	get revision(): number { return this.changeRevision; }
 	constructor(private readonly db: DB) {}
 
@@ -1235,7 +1237,32 @@ export class ConfigStore {
 		return () => { this.listeners.delete(listener); };
 	}
 
+	/** Own the outer transaction so listeners only observe durable configuration. */
+	transaction<T>(operation: () => T): T {
+		const state = this.db as DB & { inTransaction?: boolean; isTransaction?: boolean };
+		if (this.deferringNotifications || state.inTransaction === true || state.isTransaction === true) throw Error("config-transaction-already-active");
+		const point = `config_${randomUUID().replaceAll("-", "")}`;
+		this.db.exec(`SAVEPOINT ${point}`);
+		this.deferringNotifications = true;
+		let result: T;
+		try {
+			result = operation();
+			if (result && typeof (result as { then?: unknown }).then === "function") throw Error("config-transaction-must-be-synchronous");
+			this.db.exec(`RELEASE ${point}`);
+		} catch (error) {
+			try { this.db.exec(`ROLLBACK TO ${point}`); this.db.exec(`RELEASE ${point}`); }
+			finally { this.deferringNotifications = false; this.deferredNotification = undefined; }
+			throw error;
+		}
+		this.deferringNotifications = false;
+		const changed = this.deferredNotification;
+		this.deferredNotification = undefined;
+		if (changed) this.notify(changed);
+		return result;
+	}
+
 	private notify(config: AppConfig): void {
+		if (this.deferringNotifications) { this.deferredNotification = structuredClone(config); return; }
 		this.changeRevision++;
 		for (const listener of [...this.listeners]) {
 			try { listener(structuredClone(config)); }
