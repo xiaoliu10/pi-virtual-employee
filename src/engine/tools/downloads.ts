@@ -123,10 +123,10 @@ export function createDownloadTools(
 			sheet: opt(str({ description: "工作表名，默认第一个" })),
 			mode: opt(union([lit("preview"), lit("summary")], { description: "preview=预览表头与样本行（默认）；summary=聚合统计" })),
 			groupBy: opt(str({ description: "summary 模式按此列分组（列名，表头须存在）" })),
-			aggColumn: opt(str({ description: "summary 模式要聚合的数值列（默认仅计数）" })),
+			aggColumn: opt(str({ description: "summary 模式要聚合的数值列；count 指定此列时统计有效数值个数，不指定时统计行数" })),
 			aggFunc: opt(union(
 				[lit("sum"), lit("count"), lit("avg"), lit("min"), lit("max")],
-				{ description: "聚合方式，默认 count" },
+				{ description: "聚合方式，默认 count；分组时 sum/avg/min/max 必须指定 aggColumn" },
 			)),
 				limit: opt(int({ description: "preview 样本行数（默认20，最多可到 5000 全量）；summary 分组上限200" })),
 		}, { open: true }),
@@ -150,7 +150,10 @@ export function createDownloadTools(
 				}
 				const parsed = await parseSpreadsheet(p.path);
 				const sheetName = p.sheet ?? parsed.sheets[0]?.name;
-				const sheetSummary = parsed.sheets.find((s) => s.name === sheetName) ?? parsed.sheets[0];
+				const sheetSummary = parsed.sheets.find((s) => s.name === sheetName);
+				if (p.sheet !== undefined && !sheetSummary) {
+					return textResult(`未找到工作表「${p.sheet}」。可用工作表：${parsed.sheets.map((s) => s.name).join("， ")}`, { ok: false });
+				}
 				if (!sheetName || !sheetSummary) return textResult("未找到任何工作表。", { ok: false });
 
 				if ((p.mode ?? "preview") === "preview") {
@@ -179,6 +182,7 @@ export function createDownloadTools(
 				if (p.aggColumn && aCol < 0) return textResult(`未找到聚合列「${p.aggColumn}」。可用列：${formatHeaderRow(headers)}`, { ok: false });
 
 				if (gCol >= 0) {
+					if (func !== "count" && aCol < 0) return textResult(`聚合方式 ${func} 必须指定数值列 aggColumn。`, { ok: false });
 					const groups = aggregateByGroup(sheet, sheetSummary, gCol, aCol, func);
 					const cap = SUMMARY_MAX_GROUPS;
 					const sorted = [...groups.entries()].sort((a, b) => b[1].count - a[1].count);
@@ -188,7 +192,7 @@ export function createDownloadTools(
 						`工作表：${sheetName}（共 ${totalRows} 行），按「${headers[gCol] ?? gCol}」分组，${describeFunc(func, headers[aCol])}`,
 						`分组数：${groups.size}${truncated ? `（仅显示最多的 ${cap} 组）` : ""}`,
 						"",
-						...shown.map(([k, v]) => `  ${k ?? "(空)"}：${v.count} 行${aCol >= 0 ? `，${describeFunc(func, headers[aCol])}=${fmtNum(v.value)}` : ""}`),
+						...shown.map(([k, v]) => `  ${k || "(空)"}：${v.count} 行${aCol >= 0 ? `，${describeFunc(func, headers[aCol])}=${fmtNum(v.value)}` : ""}`),
 					];
 					return textResult(lines.join("\n"), { ok: true, mode: "summary", groupCount: groups.size, truncated, groups: shown });
 				}
@@ -198,7 +202,7 @@ export function createDownloadTools(
 				const lines = [
 					`工作表：${sheetName}（共 ${totalRows} 行）数值列统计：`,
 					"",
-					...stats.map((s) => `  ${s.name}：合计=${fmtNum(s.sum)}，平均=${fmtNum(s.avg)}，最小=${fmtNum(s.min)}，最大=${fmtNum(s.max)}，非空=${s.count}`),
+					...stats.map((s) => `  ${s.name}：合计=${fmtNum(s.sum)}，平均=${fmtNum(s.avg)}，最小=${fmtNum(s.min)}，最大=${fmtNum(s.max)}，数值个数=${s.count}`),
 				];
 				if (stats.length === 0) lines.push("  （无数值列；如需计数请用 groupBy 按某列分组）");
 				return textResult(lines.join("\n"), { ok: true, mode: "summary", rows: totalRows, stats });
@@ -284,6 +288,14 @@ function cellValue(sheet: { [addr: string]: unknown }, row: number, col: number)
 	return cell?.w ?? cell?.v ?? "";
 }
 
+/** Aggregation uses raw/cached values; formatting is only for preview and group labels. */
+function numericCellValue(sheet: { [addr: string]: unknown }, row: number, col: number): number | null {
+	const cell = sheet[`${colIndexToLetters(col)}${row + 1}`] as { t?: string; v?: unknown } | undefined;
+	if (!cell || cell.t === "e" || cell.t === "b" || cell.t === "z") return null;
+	// Uncached formulas have no v: never evaluate formulas or use their display text.
+	return toNumber(cell.v);
+}
+
 /** Find a column index by header label (case/trim-insensitive). */
 function findColIndex(headers: unknown[], name: string): number {
 	const want = name.trim().toLowerCase();
@@ -315,10 +327,11 @@ function readPreviewRows(
 }
 
 interface GroupAgg {
-	count: number;
-	value: number; // running sum (func decides how it's reported)
-	min: number;
-	max: number;
+	count: number; // All rows in the group, including nonnumeric cells.
+	numericCount: number;
+	value: number | null; // Selected aggregation result; null means no numeric values.
+	min: number | null;
+	max: number | null;
 }
 
 function aggregateByGroup(
@@ -331,27 +344,32 @@ function aggregateByGroup(
 	const range = decodeRange((sheet["!ref"] as string | undefined));
 	const firstRow = range ? range.firstRow + 1 : 1;
 	const lastRow = range ? range.lastRow : summary.totalRows;
+	const firstCol = range?.firstCol ?? 0;
 	const groups = new Map<string, GroupAgg>();
 	for (let r = firstRow; r <= lastRow; r++) {
-		const key = String(cellValue(sheet, r, groupCol) ?? "").trim();
-		const cur = groups.get(key) ?? { count: 0, value: 0, min: Number.POSITIVE_INFINITY, max: Number.NEGATIVE_INFINITY };
+		const key = String(cellValue(sheet, r, firstCol + groupCol) ?? "").trim();
+		const cur = groups.get(key) ?? { count: 0, numericCount: 0, value: 0, min: null, max: null };
 		cur.count += 1;
 		if (aggCol >= 0) {
-			const num = toNumber(cellValue(sheet, r, aggCol));
+			const num = numericCellValue(sheet, r, firstCol + aggCol);
 			if (num !== null) {
-				cur.value += num;
-				cur.min = Math.min(cur.min, num);
-				cur.max = Math.max(cur.max, num);
+				cur.numericCount += 1;
+				cur.value = (cur.value ?? 0) + num;
+				cur.min = cur.min === null ? num : Math.min(cur.min, num);
+				cur.max = cur.max === null ? num : Math.max(cur.max, num);
 			}
 		}
 		groups.set(key, cur);
 	}
-	// Normalize infinities for empty numeric sets.
 	for (const v of groups.values()) {
-		if (!Number.isFinite(v.min)) v.min = 0;
-		if (!Number.isFinite(v.max)) v.max = 0;
+		switch (func) {
+			case "count": v.value = aggCol >= 0 ? v.numericCount : v.count; break;
+			case "avg": v.value = v.numericCount > 0 ? (v.value ?? 0) / v.numericCount : null; break;
+			case "min": v.value = v.min; break;
+			case "max": v.value = v.max; break;
+			case "sum": break;
+		}
 	}
-	void func; // func is applied at display time (describeFunc + fmtNum) to keep value raw
 	return groups;
 }
 
@@ -367,12 +385,12 @@ function describeFunc(func: string, col: unknown): string {
 		case "max":
 			return `${name}最大`;
 		default:
-			return "计数";
+			return col === undefined ? "行数" : `${name}数值计数`;
 	}
 }
 
-function fmtNum(n: number): string {
-	if (!Number.isFinite(n)) return "—";
+function fmtNum(n: number | null): string {
+	if (n === null || !Number.isFinite(n)) return "—";
 	if (Number.isInteger(n)) return String(n);
 	return n.toFixed(2);
 }
@@ -411,7 +429,7 @@ function numericColumnStats(sheet: { [addr: string]: unknown }, summary: { heade
 		let min = Number.POSITIVE_INFINITY;
 		let max = Number.NEGATIVE_INFINITY;
 		for (let r = firstRow; r <= lastRow; r++) {
-			const n = toNumber(cellValue(sheet, r, c));
+			const n = numericCellValue(sheet, r, c);
 			if (n === null) continue;
 			sum += n;
 			count += 1;
@@ -419,7 +437,7 @@ function numericColumnStats(sheet: { [addr: string]: unknown }, summary: { heade
 			max = Math.max(max, n);
 		}
 		if (count > 0) {
-			out.push({ name: summary.headers[c] ?? `列${c}`, sum, avg: sum / count, min, max, count });
+			out.push({ name: summary.headers[c - firstCol] ?? `列${c - firstCol}`, sum, avg: sum / count, min, max, count });
 		}
 	}
 	return out;
