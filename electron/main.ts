@@ -62,6 +62,7 @@ import { ImprovementCoordinator } from "../src/engine/improvement/coordinator.js
 import { VersionBundles } from "../src/engine/improvement/versions.js";
 import { createDirectoryImprovementHook } from "../src/engine/improvement/directory-adapter.js";
 import { createCatalogImprovementHook } from "../src/engine/improvement/catalog-adapter.js";
+import { createProcessObservationHook } from "../src/engine/improvement/process-observation-adapter.js";
 import { ImprovementControl } from "../src/engine/improvement/control.js";
 import { ImprovementRunTracker } from "../src/engine/improvement/run-tracker.js";
 import { ParameterFileManager } from "../src/engine/improvement/parameter-files.js";
@@ -493,6 +494,7 @@ async function main(): Promise<void> {
 	const improvementVersions = new VersionBundles({ db, rootDir: path.join(realpathSync(userData), "improvement-versions") });
 	const improvementCoordinator = new ImprovementCoordinator({ db, store: improvementStore, versions: improvementVersions, control: improvementControl, enabled: () => config.all().rsi.enabled });
 	const catalogPresentation = createCatalogImprovementHook({ coordinator: improvementCoordinator, enabled: () => config.all().rsi.enabled });
+	const processObservation = createProcessObservationHook({ coordinator: improvementCoordinator, enabled: () => config.all().rsi.enabled });
 	const improvementRuntime = new ImprovementRuntime({ config, store: improvementStore, control: improvementControl, runs: improvementRuns, coordinator: improvementCoordinator });
 	ipcMain.handle("improvement:status", () => improvementRuntime.status());
 	ipcMain.handle("improvement:rollback", (_event, issueId: string) => improvementRuntime.rollback(issueId));
@@ -681,6 +683,7 @@ async function main(): Promise<void> {
 		runObserver: improvementRuns,
 		parameterFiles: scriptParameterFiles,
 		catalogPresentation,
+		processObservation,
 		improvementStatus: () => improvementRuntime.status(),
 		improvementRollback: id => improvementRuntime.rollback(id),
 	}, {
@@ -1723,6 +1726,7 @@ ${tailForProgress(decision.text)}`;
 		unsubscribeImprovementTelemetry();
 		clearInterval(improvementTick);
 		improvementRuntime.dispose();
+		processObservation.dispose();
 		try {
 			widgetServer?.closeAllConnections?.();
 			widgetServer?.close();

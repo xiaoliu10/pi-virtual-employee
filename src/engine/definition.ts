@@ -140,6 +140,7 @@ export interface ToolSetOptions {
 	runObserver?: RunObserver;
 	parameterFiles?: import("./improvement/parameter-files.js").RunParameterFiles;
 	catalogPresentation?: ReturnType<typeof import("./improvement/catalog-adapter.js").createCatalogImprovementHook>;
+	processObservation?: ReturnType<typeof import("./improvement/process-observation-adapter.js").createProcessObservationHook>;
 	improvementStatus?: () => unknown;
 	improvementRollback?: (issueId: string) => { ok: boolean; reason?: string };
 	/**
@@ -450,6 +451,7 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 		conversationId: options.conversationId,
 		auditLogPath: options.shellAuditLogPath,
 		runObserver: options.runObserver,
+		processObservation: options.processObservation,
 		// Process-hygiene contract ledger lives in the profile dir (same root the
 		// engine already hands to run_script for its parameter files).
 		processContractsPath: options.userDataDir ? join(options.userDataDir, "process-contracts.json") : undefined,
