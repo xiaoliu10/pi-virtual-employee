@@ -38,7 +38,7 @@ const manifestPath = join(root, "docs", "immutable.manifest.json");
  * including "just updating a hash" — fails the check until this constant is
  * updated too, which is the most conspicuous diff possible.
  */
-const MANIFEST_SHA256 = "9a256c4d90173724554b8a75f5fcd18a2267fd864ef4b6f669941358296a9a2a";
+const MANIFEST_SHA256 = "51b181ad60464e3bf3344499ee4623e71802912c7bbf9ed7e04bf679c4b410b0";
 
 const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex");
 
