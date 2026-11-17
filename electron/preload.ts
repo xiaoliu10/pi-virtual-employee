@@ -11,6 +11,7 @@ const api = {
 	getServerPort: (): Promise<number> => ipcRenderer.invoke("server:port"),
 	getConfig: () => ipcRenderer.invoke("config:get"),
 	getImprovementStatus: () => ipcRenderer.invoke("improvement:status"),
+	rollbackImprovement: (issueId: string) => ipcRenderer.invoke("improvement:rollback", issueId),
 	/** Widget listener status (running / port / failure reason) for the settings page. */
 	getWidgetStatus: () => ipcRenderer.invoke("widget:status"),
 	/** Pick and persist a free widget port for THIS profile (multi-profile safety). */

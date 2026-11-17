@@ -36,6 +36,9 @@ test('natural evidence -> candidate -> independent receipt -> single trial -> re
  const trial=select(f,'natural-task');assert.notEqual(trial.lease.version.id,originalId);
  const concurrent=select(f,'concurrent');assert.equal(concurrent.lease.version.id,originalId);
  assert.equal(trial.complete('verified').outcome,'passed');assert.equal(f.store.get(issueId).status,'promoted');
+ const proof=f.db.prepare('SELECT * FROM rsi_business_verdicts WHERE run=?').get('natural-task');
+ assert.equal(proof.outcome,'passed');assert.deepEqual(JSON.parse(proof.evidence),['business:checked']);
+ assert.throws(()=>select(f,'natural-task'),/completed-run-id-reused/);
  const reused=select(f,'next-task');assert.equal(reused.lease.version.id,trial.lease.version.id);
  assert.match(readFileSync(old.lease.entryPath,'utf8'),/baseline/);
  assert.equal(reused.complete('wrong').outcome,'failed');assert.equal(f.store.get(issueId).status,'rolled-back');

@@ -35,6 +35,7 @@ export interface SettingsToolDeps {
 	onConfigChanged?: () => void;
 	conversationId: string;
 	improvementStatus?: () => unknown;
+	improvementRollback?: (issueId: string) => { ok: boolean; reason?: string };
 }
 
 /** Blocks that must go through their dedicated tools instead of raw writes. */
@@ -207,7 +208,7 @@ export function createManageSettingsTool(deps: SettingsToolDeps): AgentTool {
 			`读取或修改本系统的任意配置项（仅限 IM 单聊；${writeRule}）。` +
 			"action=list 列出全部可配置的根块；action=get 按 path 读单个值（如 general.longTaskProgressMin、kb.local.topK、browser.headless、filesystem.allowedDirs）；" +
 			"action=dump 按 path 列出一个块的全部配置项及当前值（密钥自动打码；不传 path 默认 dump 全部根块的键名概览）；" +
-			"action=set 按 path 写入 value（数值段访问数组元素，如 im.channels.0.enabled）。" +
+			"action=set 按 path 写入 value（数值段访问数组元素，如 im.channels.0.enabled）。action=rsi_status 查看持续改进状态；action=rsi_rollback path=<改进记录 id> 回退试用或已应用改进，关闭 RSI 后仍可用，仅管理员单聊。" +
 			"run_command 同步命令超时用 capabilities.shell.timeoutSec（秒，默认 300，0=不限制）；后台命令时限用 capabilities.shell.backgroundTimeoutSec（默认 0=不限时）；单次轮询等待用 capabilities.shell.pollTimeoutSec（默认 30 秒，0=立即返回，等待结束不杀进程）；模型请求超时用 general.requestTimeoutMin（分钟）。" +
 			(fullAccess
 			? "自主提案后台挖掘：capabilities.autonomousMining.enabled（默认 false）与 capabilities.autonomousMining.intervalHours（默认 4，1-24 小时）；管理员单聊 set enabled=true 开启、false 关闭。"
@@ -219,7 +220,7 @@ export function createManageSettingsTool(deps: SettingsToolDeps): AgentTool {
 				? "注意修改 model 块（供应商/默认模型）有失联风险——配错将无法再通过对话恢复；切换前先核对该模型确在目标供应商 models 列表，核对无误且管理员已明确指示即可直接执行。"
 				: "注意修改 model 块（供应商/默认模型）有失联风险——配错将无法再通过对话恢复，请谨慎核对。"),
 		parameters: obj({
-			action: union([lit("list"), lit("get"), lit("dump"), lit("set"), lit("rsi_status")], {
+			action: union([lit("list"), lit("get"), lit("dump"), lit("set"), lit("rsi_status"), lit("rsi_rollback")], {
 				description: fullAccess
 					? "list=列出可配置块；get=读单个值；dump=按块列出全部配置项（敏感值自动打码）；set=写配置（完全访问开启，直接执行）"
 					: "list=列出可配置块；get=读单个值；dump=按块列出全部配置项（敏感值自动打码）；set=写配置（需确认）",
@@ -232,7 +233,15 @@ export function createManageSettingsTool(deps: SettingsToolDeps): AgentTool {
 			),
 		}, { open: true }),
 		async execute(_toolCallId, params) {
-			const { action } = params as { action: "list" | "get" | "dump" | "set" | "rsi_status"; path?: string; value?: unknown };
+			const { action } = params as { action: "list" | "get" | "dump" | "set" | "rsi_status" | "rsi_rollback"; path?: string; value?: unknown };
+			if (action === "rsi_rollback") {
+				const gate = requireConfirmedAdmin(deps, { needConfirmation: false });
+				if ("content" in gate) return gate;
+				const id = (params as { path?: string }).path?.trim() ?? "";
+				if (!id || !deps.improvementRollback) return refuse("请用 path 指定改进记录 id；回退服务必须已连接。");
+				const result = deps.improvementRollback(id);
+				return { content: [{ type: "text", text: result.ok ? "已回退改进，后续任务使用稳定版本；已发生的业务操作不会被撤销。" : `未回退：${result.reason ?? "没有可回退的版本"}` }], details: result };
+			}
 			if (action === "rsi_status") {
 				const gate = requireConfirmedAdmin(deps, { needConfirmation: false });
 				if ("content" in gate) return gate;
