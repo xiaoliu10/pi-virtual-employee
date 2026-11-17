@@ -466,16 +466,18 @@ export class ImprovementStore {
 		return prepared;
 	}
 
-	/** 手动事务（两驱动通用的最小公约数；操作均为同步，无重入）。 */
+	/** Nest safely inside atomic version selection and receipt transactions. */
 	private tx<T>(fn: () => T): T {
-		this.db.exec("BEGIN IMMEDIATE");
+		const point = `ledger_${randomUUID().replaceAll("-", "")}`;
+		this.db.exec(`SAVEPOINT ${point}`);
 		try {
 			const result = fn();
-			this.db.exec("COMMIT");
+			this.db.exec(`RELEASE SAVEPOINT ${point}`);
 			return result;
 		} catch (error) {
 			try {
-				this.db.exec("ROLLBACK");
+				this.db.exec(`ROLLBACK TO SAVEPOINT ${point}`);
+				this.db.exec(`RELEASE SAVEPOINT ${point}`);
 			} catch {
 				/* 事务已不存在——保底不遮蔽原始错误 */
 			}

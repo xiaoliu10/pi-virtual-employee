@@ -1,0 +1,216 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { DB } from "../../db/sqlite.js";
+import type { ImprovementStore } from "../../db/improvement-store.js";
+import type { ImprovementControl, ImprovementPermit } from "./control.js";
+import type { Dimension, IssueState, Scope, TargetKind } from "./types.js";
+import type { VersionBundles, VersionInfo, VersionLease } from "./versions.js";
+
+export interface FrozenImprovementContract {
+	id: string;
+	family: string;
+	scope: Scope;
+	environmentHash: string;
+	dimension: Dimension;
+	targetKind: Exclude<TargetKind, "core">;
+	/** Frozen developer/administrator oracle. Never supplied by the candidate producer. */
+	cases: unknown;
+}
+export interface CandidateArtifact { entry: string; files: Record<string, string> }
+export interface IndependentEvaluation {
+	passed: boolean;
+	criticalFailures: number;
+	evidenceRefs: string[];
+	metrics: Record<string, number | boolean | string>;
+}
+export interface BusinessVerdict { outcome: "passed" | "failed" | "unknown"; evidenceRefs: string[] }
+/** Internal registration boundary. None of these callbacks is exposed to model tools. */
+export interface ImprovementAdapter {
+	contract: FrozenImprovementContract;
+	baseline: CandidateArtifact;
+	/** Bounded producer, isolated from tools and evaluator writes. */
+	produce(input: { baseline: CandidateArtifact; signal: AbortSignal }): Promise<CandidateArtifact | undefined>;
+	evaluate(input: { baseline: CandidateArtifact; candidate: CandidateArtifact; contract: FrozenImprovementContract; signal: AbortSignal }): Promise<IndependentEvaluation>;
+	/** Rechecks actual effects/outputs independently of the process exit code. */
+	verifyBusiness(input: { version: VersionInfo; evidence: unknown; contract: FrozenImprovementContract }): BusinessVerdict;
+}
+interface Registration { adapter: ImprovementAdapter; contract: FrozenImprovementContract; contractHash: string; scopeKey: string }
+interface Deployment { issue: string; candidate: string; receipt: string; version: string; baseline: string; generation: number; family: string; scope: string; contract: string; environment: string }
+export interface ImprovementSelection {
+	lease: VersionLease;
+	/** Call only at real completion, including background processes. */
+	complete(evidence: unknown): BusinessVerdict;
+}
+function canonical(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+	if (value && typeof value === "object") return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
+	return JSON.stringify(value) ?? "null";
+}
+export const improvementHash = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
+const scopeKey = (scope: Scope): string => improvementHash(scope);
+function snapshot<T>(value: T): T { return JSON.parse(JSON.stringify(value)) as T; }
+
+/** Coordinates only trusted registered recipes. Unregistered scripts remain diagnostic-only. */
+export class ImprovementCoordinator {
+	private registrations = new Map<string, Registration>();
+	constructor(private readonly deps: { db: DB; store: ImprovementStore; versions: VersionBundles; control: ImprovementControl; enabled: () => boolean }) {
+		deps.db.exec(`CREATE TABLE IF NOT EXISTS rsi_deployments(
+			issue TEXT PRIMARY KEY,candidate TEXT NOT NULL,receipt TEXT NOT NULL,version TEXT NOT NULL UNIQUE,
+			baseline TEXT NOT NULL,generation INTEGER NOT NULL,family TEXT NOT NULL,scope TEXT NOT NULL,
+			contract TEXT NOT NULL,environment TEXT NOT NULL);
+			CREATE TRIGGER IF NOT EXISTS rsi_deployment_capacity BEFORE INSERT ON rsi_deployments
+			WHEN (SELECT COUNT(*) FROM rsi_deployments)>=256 BEGIN SELECT RAISE(ABORT,'deployment-capacity'); END;`);
+	}
+	private atomic<T>(fn: () => T): T {
+		const name = `coordinator_${randomUUID().replaceAll("-", "")}`;
+		this.deps.db.exec(`SAVEPOINT ${name}`);
+		try { const result = fn(); this.deps.db.exec(`RELEASE ${name}`); return result; }
+		catch (error) { this.deps.db.exec(`ROLLBACK TO ${name}`); this.deps.db.exec(`RELEASE ${name}`); throw error; }
+	}
+	private key(family: string, scope: string): string { return JSON.stringify([family, scope]); }
+	register(adapter: ImprovementAdapter): void {
+		const contract = snapshot(adapter.contract);
+		if (!contract.family || contract.family.length > 128 || contract.family !== contract.scope.family || !contract.id || !contract.environmentHash || JSON.stringify(contract).length > 256 * 1024) throw Error("invalid-improvement-registration");
+		const key = scopeKey(contract.scope);
+		if (this.registrations.size >= 64 || this.registrations.has(this.key(contract.family, key))) throw Error("duplicate-or-full-improvement-registration");
+		const registration = { adapter, contract, contractHash: improvementHash(contract), scopeKey: key };
+		// Baselines are trusted snapshots; registration does not imply optimization authorization.
+		const version = this.deps.versions.stage({ ...snapshot(adapter.baseline), family: contract.family, kind: contract.targetKind, scopeKey: key, contractHash: registration.contractHash, environmentHash: contract.environmentHash });
+		this.deps.versions.registerStable(version.id);
+		this.registrations.set(this.key(contract.family, key), registration);
+	}
+	/** Natural evidence event, already scoped by the trusted caller. */
+	observe(input: { family: string; scope: Scope; evidenceRef: string; problemKey: string; title: string }): { issueId?: string; reason?: string } {
+		if (!this.deps.enabled() || !this.deps.control.status().enabled) return { reason: "disabled" };
+		const reg = this.registrations.get(this.key(input.family, scopeKey(input.scope)));
+		if (!reg) return { reason: "no-registered-business-oracle" };
+		const issue = this.deps.store.observe({ key: `${reg.contractHash.slice(0, 16)}:${input.problemKey}`, title: input.title,
+			dimension: reg.contract.dimension, targetKind: reg.contract.targetKind, scope: reg.contract.scope,
+			evidenceRefs: [input.evidenceRef], summary: "已登记独立验收契约；改进仅适用于相同任务族及作用域。" });
+		if (issue.status !== "observed") return { issueId: issue.id, reason: issue.status };
+		const queued = this.deps.control.enqueue({ issueId: issue.id, run: permit => this.improve(issue.id, reg, permit) });
+		return { issueId: issue.id, reason: queued.reason };
+	}
+	private move(id: string, from: IssueState, to: IssueState, reason: string): void {
+		if (!this.deps.store.transition(id, { from, to, reason })) throw Error("stale-improvement-state");
+	}
+	private current(reg: Registration, generation: number): boolean {
+		const control = this.deps.control.status();
+		return this.deps.enabled() && control.enabled && control.generation === generation && this.registrations.get(this.key(reg.contract.family, reg.scopeKey)) === reg;
+	}
+	private versionArtifact(version: VersionInfo): CandidateArtifact {
+		// Verified manifest in this profile's database, never an arbitrary host directory.
+		if (!this.deps.versions.verify(version.id)) throw Error("corrupt-improvement-version");
+		const row = this.deps.db.prepare("SELECT manifest FROM rsi_versions WHERE id=?").get(version.id) as { manifest: string };
+		const manifest = JSON.parse(row.manifest) as CandidateArtifact;
+		return { entry: manifest.entry, files: { ...manifest.files } };
+	}
+	private async improve(issueId: string, reg: Registration, permit: ImprovementPermit): Promise<void> {
+		let baselineLease: VersionLease | undefined;
+		let candidateVersion: VersionInfo | undefined;
+		try {
+			if (!permit.current() || !this.current(reg, permit.generation)) return;
+			this.move(issueId, "observed", "diagnosed", "registered-contract-frozen-before-generation");
+			baselineLease = this.deps.versions.select({ family: reg.contract.family, scopeKey: reg.scopeKey, runId: `evaluation-${permit.id}` });
+			if (!baselineLease || baselineLease.version.environmentHash !== reg.contract.environmentHash) throw Error("baseline-unavailable");
+			const baseline = this.versionArtifact(baselineLease.version);
+			const produced = await reg.adapter.produce({ baseline: snapshot(baseline), signal: permit.signal });
+			if (!permit.current() || !this.current(reg, permit.generation)) throw Error("authorization-expired");
+			if (!produced) throw Error("no-supported-candidate");
+			const candidate = snapshot(produced);
+			candidateVersion = this.deps.versions.stage({ ...candidate, family: reg.contract.family, kind: reg.contract.targetKind, baselineId: baselineLease.version.id,
+				scopeKey: reg.scopeKey, contractHash: reg.contractHash, environmentHash: reg.contract.environmentHash });
+			this.move(issueId, "diagnosed", "candidate", "bounded-candidate-staged");
+			const candidateId = this.deps.store.createCandidate({ issueId, baselineHash: baselineLease.version.id, candidateHash: candidateVersion.id,
+				contractHash: reg.contractHash, environmentHash: reg.contract.environmentHash, artifactRef: `version:${candidateVersion.id}`, generation: permit.generation });
+			this.move(issueId, "candidate", "evaluating", "independent-frozen-contract-evaluation");
+			const result = await reg.adapter.evaluate({ baseline: snapshot(baseline), candidate: snapshot(candidate), contract: snapshot(reg.contract), signal: permit.signal });
+			if (!permit.current() || !this.current(reg, permit.generation)) throw Error("authorization-expired");
+			this.atomic(() => {
+				const receiptId = this.deps.store.recordEvaluation({ candidateId, baselineHash: baselineLease!.version.id, candidateHash: candidateVersion!.id,
+					contractHash: reg.contractHash, environmentHash: reg.contract.environmentHash,
+					passed: result.passed, criticalFailures: result.criticalFailures, evidenceRefs: result.evidenceRefs, metrics: result.metrics });
+				if (!result.passed || result.criticalFailures !== 0) {
+					this.deps.versions.markQuarantined(candidateVersion!.id);
+					this.move(issueId, "evaluating", "rejected", "independent-evaluation-rejected"); return;
+				}
+				this.move(issueId, "evaluating", "eligible", "frozen-contract-passed-production-benefit-unmeasured");
+				const authorization = () => permit.current() && this.current(reg, permit.generation) && this.deps.store.authorizeCandidate({ candidateId, receiptId,
+					generation: permit.generation, baselineHash: baselineLease!.version.id, contractHash: reg.contractHash, environmentHash: reg.contract.environmentHash });
+				if (!this.deps.versions.startTrial({ candidateId: candidateVersion!.id, expectedStableId: baselineLease!.version.id, authorize: authorization })) throw Error("trial-cas-refused");
+				this.move(issueId, "eligible", "trial", "eligible-for-one-fitting-natural-task");
+				this.deps.db.prepare("INSERT INTO rsi_deployments VALUES(?,?,?,?,?,?,?,?,?,?)").run(issueId, candidateId, receiptId, candidateVersion!.id, baselineLease!.version.id, permit.generation,
+					reg.contract.family, reg.scopeKey, reg.contractHash, reg.contract.environmentHash);
+			});
+		} catch (error) {
+			const issue = this.deps.store.get(issueId);
+			if (issue && ["observed", "diagnosed", "candidate", "evaluating", "eligible"].includes(issue.status)) {
+				this.deps.store.transition(issueId, { from: issue.status, to: "cancelled", reason: permit.current() ? "candidate-unavailable-or-validation-failed" : "authorization-expired" });
+			}
+			throw error;
+		} finally { baselineLease?.release(); }
+	}
+	private deployment(versionId: string): Deployment | undefined {
+		return this.deps.db.prepare("SELECT * FROM rsi_deployments WHERE version=?").get(versionId) as Deployment | undefined;
+	}
+	select(input: { family: string; scope: Scope; runId: string }): ImprovementSelection | undefined {
+		const reg = this.registrations.get(this.key(input.family, scopeKey(input.scope)));
+		if (!reg) return undefined;
+		this.reconcileAuthorization();
+		const lease = this.deps.versions.select({ family: input.family, scopeKey: reg.scopeKey, runId: input.runId,
+			useTrial: this.deps.enabled() && this.deps.control.status().enabled });
+		if (!lease) return undefined;
+		if (lease.version.environmentHash !== reg.contract.environmentHash) { lease.release(); return undefined; }
+		let completed = false;
+		return { lease, complete: evidence => {
+			if (completed) return { outcome: "unknown", evidenceRefs: [] };
+			completed = true;
+			try {
+				let verdict: BusinessVerdict;
+				try { verdict = reg.adapter.verifyBusiness({ version: lease.version, evidence, contract: snapshot(reg.contract) }); }
+				catch { verdict = { outcome: "unknown", evidenceRefs: [] }; }
+				if (!["passed", "failed", "unknown"].includes(verdict.outcome) || !Array.isArray(verdict.evidenceRefs) || verdict.evidenceRefs.length > 20 || verdict.evidenceRefs.some(x => typeof x !== "string" || !x || x.length > 200) || (verdict.outcome !== "unknown" && !verdict.evidenceRefs.length)) verdict = { outcome: "unknown", evidenceRefs: [] };
+				const deployment = this.deployment(lease.version.id);
+				if (deployment) this.settle(reg, deployment, verdict);
+				return verdict;
+			} finally { lease.release(); }
+		} };
+	}
+	private settle(reg: Registration, d: Deployment, verdict: BusinessVerdict): void {
+		this.atomic(() => {
+			const issue = this.deps.store.get(d.issue);
+			if (!issue || !["trial", "promoted"].includes(issue.status)) return;
+			if (verdict.outcome !== "passed" || (issue.status === "trial" && !this.current(reg, d.generation))) {
+				// Unknown effects are quarantined for reconciliation. Never replay business writes.
+				const result = this.deps.versions.rollback({ family: d.family, scopeKey: d.scope, expectedVersionId: d.version });
+				if (!result.ok) throw Error(`protective-rollback-${result.reason}`);
+				this.move(d.issue, issue.status, "rolled-back", verdict.outcome === "failed" ? "business-verification-failed" : verdict.outcome === "unknown" ? "business-effects-unknown-no-replay" : "authorization-expired");
+				return;
+			}
+			if (issue.status === "promoted") return;
+			const authorize = () => this.current(reg, d.generation) && d.contract === reg.contractHash && this.deps.store.authorizeCandidate({ candidateId: d.candidate, receiptId: d.receipt,
+				generation: d.generation, baselineHash: d.baseline, contractHash: d.contract, environmentHash: d.environment });
+			if (!this.deps.versions.acceptTrial({ family: d.family, scopeKey: d.scope, versionId: d.version, authorize })) throw Error("promotion-cas-refused");
+			this.move(d.issue, "trial", "promoted", "natural-task-business-evidence-verified");
+		});
+	}
+	/** On disable/restart invalidate pending trials, while existing run pins stay intact. */
+	reconcileAuthorization(): void {
+		const rows = this.deps.db.prepare("SELECT * FROM rsi_deployments LIMIT 256").all() as Deployment[];
+		for (const d of rows) {
+			if (this.deps.store.get(d.issue)?.status !== "trial") continue;
+			const reg = this.registrations.get(this.key(d.family, d.scope));
+			if (!reg || !this.current(reg, d.generation) || reg.contractHash !== d.contract) this.rollback(d.issue);
+		}
+	}
+	/** Admin or protective recovery entry; safe while optimization is disabled. */
+	rollback(issueId: string): { ok: boolean; reason?: string } {
+		return this.atomic(() => {
+			const d = this.deps.db.prepare("SELECT * FROM rsi_deployments WHERE issue=?").get(issueId) as Deployment | undefined;
+			const issue = this.deps.store.get(issueId);
+			if (!d || !issue || !["trial", "promoted"].includes(issue.status)) return { ok: false, reason: "no-current-deployment" };
+			const result = this.deps.versions.rollback({ family: d.family, scopeKey: d.scope, expectedVersionId: d.version });
+			if (result.ok) this.move(issueId, issue.status, "rolled-back", "protective-or-administrator-rollback");
+			return result;
+		});
+	}
+}
