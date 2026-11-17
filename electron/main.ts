@@ -62,6 +62,7 @@ import { ImprovementCoordinator } from "../src/engine/improvement/coordinator.js
 import { VersionBundles } from "../src/engine/improvement/versions.js";
 import { ImprovementControl } from "../src/engine/improvement/control.js";
 import { ImprovementRunTracker } from "../src/engine/improvement/run-tracker.js";
+import { ParameterFileManager } from "../src/engine/improvement/parameter-files.js";
 import { DocumentService } from "../src/documents/document-service.js";
 import { FileSystemService } from "../src/filesystem/filesystem-service.js";
 import { ArtifactStore } from "../src/db/artifact-store.js";
@@ -484,6 +485,8 @@ async function main(): Promise<void> {
 	const config = new ConfigStore(db);
 	const improvementControl = new ImprovementControl({ storage: new ImprovementBudgetStore(db) });
 	const improvementRuns = new ImprovementRunTracker();
+	const scriptParameterFiles = new ParameterFileManager(userData);
+	improvementRuns.subscribe(scriptParameterFiles);
 	const improvementStore = new ImprovementStore(db);
 	const improvementVersions = new VersionBundles({ db, rootDir: path.join(realpathSync(userData), "improvement-versions") });
 	const improvementCoordinator = new ImprovementCoordinator({ db, store: improvementStore, versions: improvementVersions, control: improvementControl, enabled: () => config.all().rsi.enabled });
@@ -672,6 +675,7 @@ async function main(): Promise<void> {
 		// Every run keeps its own parameter file through actual process completion.
 		userDataDir: userData,
 		runObserver: improvementRuns,
+		parameterFiles: scriptParameterFiles,
 		improvementStatus: () => improvementRuntime.status(),
 		improvementRollback: id => improvementRuntime.rollback(id),
 	}, {

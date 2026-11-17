@@ -138,6 +138,7 @@ export interface ToolSetOptions {
 	userDataDir?: string;
 	/** Actual shell lifetime events, including background completion. */
 	runObserver?: RunObserver;
+	parameterFiles?: import("./improvement/parameter-files.js").RunParameterFiles;
 	improvementStatus?: () => unknown;
 	improvementRollback?: (issueId: string) => { ok: boolean; reason?: string };
 	/**
@@ -465,6 +466,7 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 		tools.push(createRunScriptTool({
 			...shellDeps,
 			userDataDir: options.userDataDir,
+			parameterFiles: options.parameterFiles,
 			runCommand: async (input) => {
 				const result = await executeCommand(shellDeps, input, input.signal);
 				const text = result.content.map((c) => c.text).join("\n");

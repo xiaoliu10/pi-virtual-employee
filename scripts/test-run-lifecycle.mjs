@@ -15,8 +15,10 @@ export { ConfigStore } from './src/db/config-store.ts';
 export { executeCommand, createRunCommandTool, createManageProcessTool, disposeShellCommands } from './src/engine/tools/shell.ts';
 export { createRunScriptTool } from './src/engine/tools/run-script.ts';
 export { buildTools } from './src/engine/definition.ts';
+export { ImprovementRunTracker } from './src/engine/improvement/run-tracker.ts';
+export { ParameterFileManager } from './src/engine/improvement/parameter-files.ts';
 `, resolveDir: root, loader: "ts" }, outfile: join(work, "tools.mjs"), bundle: true, platform: "node", format: "esm", packages: "external" });
-const { ConfigStore, executeCommand, createRunCommandTool, createManageProcessTool, disposeShellCommands, createRunScriptTool, buildTools } = await import(pathToFileURL(join(work, "tools.mjs")));
+const { ConfigStore, executeCommand, createRunCommandTool, createManageProcessTool, disposeShellCommands, createRunScriptTool, buildTools, ImprovementRunTracker, ParameterFileManager } = await import(pathToFileURL(join(work, "tools.mjs")));
 const script = join(work, "hold.cjs");
 await writeFile(script, `const fs = require('node:fs');
 if (process.argv[2] === '--params-file') {
@@ -45,7 +47,10 @@ function fixture(t) {
 
 test('registered run_script forwards trusted metadata to the shared executor observer', async t => {
  const f = fixture(t);
- const tools = buildTools({ ...f.deps, userDataDir: work, kbEnabled: false, learnEnabled: false });
+ const tracker = new ImprovementRunTracker();
+ tracker.subscribe(f.deps.runObserver);
+ const parameters = new ParameterFileManager(work); tracker.subscribe(parameters);
+ const tools = buildTools({ ...f.deps, runObserver: tracker, parameterFiles: parameters, userDataDir: work, kbEnabled: false, learnEnabled: false });
  const tool = tools.find(tool => tool.name === 'run_script');
  assert.ok(tool);
  const result = await tool.execute('public-id', { script, params: { purpose: 'test-key' }, background: true });
@@ -55,6 +60,7 @@ test('registered run_script forwards trusted metadata to the shared executor obs
  assert.equal(f.ends.length, 0);
  await until(() => f.ends.length === 1);
  assert.equal(f.ends[0].outcome, 'succeeded');
+ await assert.rejects(stat(result.details.paramsFile), { code: 'ENOENT' });
 });
 
 test('background lifetime persists after launch, without polling; terminal is exactly once and metadata only', async t => {
