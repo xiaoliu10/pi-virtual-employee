@@ -77,7 +77,7 @@ function createAdapter(scope: Scope) {
      denseVisits += (snapshot.lastRow - snapshot.firstRow) * (snapshot.lastCol - snapshot.firstCol + 1);
      sparseVisits += result.visited;
     }
-    return { passed: sparseVisits < denseVisits, criticalFailures: 0, evidenceRefs: ["fixture:spreadsheet-snapshot-summary-v1"], metrics: { cases: FIXTURES.length, denseVisits, sparseVisits, baselineTotalCellVisits: denseVisits * 3, candidateTotalCellVisits: denseVisits * 2 + sparseVisits, latencyMeasured: false, remoteExportComplete: false } };
+    return { passed: sparseVisits < denseVisits, criticalFailures: 0, evidenceRefs: ["fixture:spreadsheet-snapshot-summary-v1"], metrics: { cases: FIXTURES.length, denseVisits, sparseVisits, modeledBaselineAggregationVisits: denseVisits * 3, modeledCandidateAggregationVisits: denseVisits * 2 + sparseVisits, excludesSnapshotAndSparsePreprocessing: true, latencyMeasured: false, remoteExportComplete: false } };
    } catch { signal.throwIfAborted(); return { passed: false, criticalFailures: 1, evidenceRefs: ["fixture:spreadsheet-summary-rejected"], metrics: {} }; }
   },
   verifyBusiness({ version, evidence }) {

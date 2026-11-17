@@ -49,6 +49,10 @@ test('strict policy and independent verifier reject extra fields, bad totals and
  const candidate=await adapter.produce(args);const result=await adapter.evaluate({...args,candidate});
  assert.equal(result.passed,true,JSON.stringify(result));assert.ok(result.metrics.sparseVisits<result.metrics.denseVisits);
  assert.equal(result.metrics.latencyMeasured,false);
+ assert.equal(result.metrics.excludesSnapshotAndSparsePreprocessing,true);
+ assert.ok(result.metrics.modeledCandidateAggregationVisits<result.metrics.modeledBaselineAggregationVisits);
+ assert.equal(result.metrics.baselineTotalCellVisits,undefined);
+ assert.equal(result.metrics.candidateTotalCellVisits,undefined);
  for(const raw of ['{}','{"version":1,"traversal":"sparse","code":"test-key"}','{"version":1,"traversal":"other"}']){
   assert.equal((await adapter.evaluate({...args,candidate:{entry:'spreadsheet-policy.json',files:{'spreadsheet-policy.json':raw}}})).passed,false);
  }
