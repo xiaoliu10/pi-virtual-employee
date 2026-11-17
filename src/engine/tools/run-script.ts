@@ -26,12 +26,13 @@
  * would not have fixed (it would still receive argv, still re-tokenize, and add
  * path-mapping problems on top).
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { bool, lit, obj, opt, str, union, map } from "@earendil-works/pi-schema";
 import type { ShellToolDeps } from "./shell.js";
+import type { RunContext } from "../run-lifecycle.js";
 
 /** Where the parameter files live, relative to the app's user data dir. */
 export const PARAM_DIR = "script-params";
@@ -53,7 +54,7 @@ export interface RunScriptDeps extends ShellToolDeps {
 	 * the executable allowlist, the audit trail and the session bookkeeping all
 	 * stay in one place — this tool must not become a second, weaker executor.
 	 */
-	runCommand: (input: { command: string; workingDir?: string; background?: boolean; signal?: AbortSignal }) => Promise<
+	runCommand: (input: { command: string; workingDir?: string; background?: boolean; signal?: AbortSignal; runContext?: RunContext }) => Promise<
 		{ text: string; isError?: boolean }
 	>;
 }
@@ -135,12 +136,15 @@ export function createRunScriptTool(deps: RunScriptDeps): AgentTool {
 			// the readable stem stays so the directory is still easy to inspect.
 			const stem = paramDirName(script);
 			const dir = join(deps.userDataDir, PARAM_DIR, stem);
-			const file = join(dir, "params.json");
+			const runContext: RunContext = { runId: randomUUID(), scriptPath: script };
+			const file = join(dir, `${runContext.runId}.json`);
 			try {
-				mkdirSync(dirname(file), { recursive: true });
+				mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
 				// UTF-8 without BOM: Node and python both read it as UTF-8, and a BOM
 				// would make python's json.load fail on some versions.
-				writeFileSync(file, body, "utf8");
+				// Retained through background completion. Parent retention must only
+				// prune terminal runs; tool-call identifiers never become paths.
+				writeFileSync(file, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
 			} catch (err) {
 				return refuse(`参数文件写入失败：${err instanceof Error ? err.message : String(err)}`);
 			}
@@ -151,6 +155,7 @@ export function createRunScriptTool(deps: RunScriptDeps): AgentTool {
 			const command = buildCommand(runtime, script, file);
 			const result = await deps.runCommand({
 				command,
+				runContext,
 				workingDir: input.workingDir ? resolve(input.workingDir) : undefined,
 				background: input.background,
 				// Forward the turn's abort signal: without it an aborted turn could
@@ -166,6 +171,7 @@ export function createRunScriptTool(deps: RunScriptDeps): AgentTool {
 			return {
 				content: [{ type: "text" as const, text: preamble + result.text }],
 				isError: result.isError,
+				details: { runId: runContext.runId, scriptPath: script, paramsFile: file },
 			} as never;
 		},
 	};
