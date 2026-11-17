@@ -56,6 +56,7 @@ const MAX_VALUE_CHARS = 20_000;
 
 /** Root-block catalog for the list action (also the discovery surface for the model). */
 export const ROOT_CATALOG: Record<string, string> = {
+	rsi: "持续改进（rsi.enabled，布尔，默认 false；管理员单聊通过 set rsi.enabled true/false 开关，沿用现有确认策略，保存立即生效。开启后在授权范围内自动发现问题、生成候选、评测和推广，覆盖可靠性、能力、安全、效率与体验；验证不足保留稳定版本。关闭取消未应用候选，不中断业务；可查询和回退。内核、权限、验收标准和发版不允许自动修改；旧脚本优化开关及导入配置不授予本功能权限）",
 	model: "模型供应商与默认模型（suppliers/defaultSupplierId/defaultModelId；每个 supplier 条目内还有 per-model 覆盖：modelImage/modelContextWindow/modelMaxTokens/modelThinkingLevel（思考档位 off/minimal/low/medium/high/xhigh/max，推理模型配 high/xhigh；进度汇报与主回合都跟随它，不支持的档位自动降级、非推理模型配 off），按 modelId 键值写入，如 model.suppliers.0.modelMaxTokens = {\"模型ID\": 32768}（单次输出上限：输出与输入共享上下文窗口，网关报 ContextWindowExceeded 且要求的 output 很大时就把它调小；不配时先查网关 model-info 接口（litellm /model/info），查不到才回退默认 32768）；改动错误会导致员工失联）；model.sessionAffinity（布尔，默认 true）= 会话亲和：每个模型请求带会话标识 header，同一会话粘同一上游以提升网关 prompt 缓存命中，false 关闭）",
 	identity: "员工身份（name/role/duty/serviceHours）",
 	im: "IM 渠道（im.enabled/channels[].appId/appSecret 等）",
