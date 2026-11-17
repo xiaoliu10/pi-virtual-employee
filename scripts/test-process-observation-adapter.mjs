@@ -265,6 +265,26 @@ test('failed late protection survives disposal and coordinator restart without a
  future.dispose();fresh.dispose();
 });
 
+test('protection insert failure remains blocking across valid completion, disposal and fresh selection',async t=>{
+ for(const action of ['valid','dispose','fresh'])await t.test(action,async t=>{
+  const s=setup(t);await discover(s);const trial=stream(s.hook);trial.close();
+  const accept=s.versions.acceptTrial.bind(s.versions);
+  s.versions.acceptTrial=()=>{throw Error('injected-promotion');};drain(trial);s.versions.acceptTrial=accept;
+  s.db.exec("CREATE TEMP TRIGGER fail_protection BEFORE INSERT ON rsi_pending_protection BEGIN SELECT RAISE(ABORT,'injected-protection-insert'); END");
+  assert.throws(()=>trial.observation.prepare(offset=>({...trial.read(offset),output:'forged'})),/injected-protection-insert/);
+  const blocked=new ImprovementCoordinator({db:s.db,store:s.store,versions:s.versions,control:s.control,enabled:()=>true});
+  const blockedHook=createProcessObservationHook({coordinator:blocked,enabled:()=>true});
+  assert.equal(blockedHook.attach(identity),undefined);blockedHook.dispose();
+  s.db.exec('DROP TRIGGER fail_protection');
+  if(action==='valid'){const p=trial.observation.prepare(trial.read.bind(trial));p.commit();}
+  if(action==='dispose')trial.dispose();
+  const fresh=new ImprovementCoordinator({db:s.db,store:s.store,versions:s.versions,control:s.control,enabled:()=>true});
+  const hook=createProcessObservationHook({coordinator:fresh,enabled:()=>true});
+  const next=stream(hook);assert.ok(drain(next)[0].offset>0);
+  assert.equal(s.store.list()[0].status,'rolled-back');next.dispose();hook.dispose();trial.dispose();
+ });
+});
+
 test('older stable protection never depends on presentation status at capture time',async t=>{
  const s=setup(t);await discover(s);const trial=stream(s.hook);trial.close();drain(trial);trial.dispose();
  s.coordinator.status=()=>[];
