@@ -61,6 +61,23 @@ test('parallel candidate evaluations cannot overwrite each other or a live sessi
   assert.deepEqual(agents.slice(start).map(a => a.options.initialState.systemPrompt), ['context=dt:same;rules=a', 'context=dt:same;rules=b']);
 });
 
+test('fixture prompt never loads live memory, skills, identity or extra instructions', () => {
+  const value=engine();delete value.buildPromptWithRules;
+  value.config={all:()=>{throw Error('production config read');}};
+  value.knowledge={listMemoryIndex:()=>{throw Error('private memory read');}};
+  value.getCachedSkills=()=>{throw Error('private skills read');};
+  const prompt=value.buildPromptWithRules('private-chat','candidate-rule');
+  assert.ok(prompt.includes('candidate-rule'));assert.ok(prompt.includes('eval:fixture'));
+  assert.equal(prompt.includes('private-chat'),false);
+});
+
+test('credential-bearing or oversized inputs are refused before provider invocation', async () => {
+ const value=engine();const count=agents.length;
+ await assert.rejects(value.runEvalTurn('dt:test','candidate','password=test-key'),/凭据/);
+ await assert.rejects(value.runEvalTurn('dt:test','candidate','x'.repeat(8001)),/有界/);
+ assert.equal(agents.length,count);
+});
+
 test('provider errors clean up the isolated agent and propagate failure', async () => {
   const value = engine();
   await assert.rejects(value.runEvalTurn('dt:test', 'candidate', 'fail'), /fixture-failure/);
