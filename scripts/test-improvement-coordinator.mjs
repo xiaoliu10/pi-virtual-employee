@@ -105,6 +105,15 @@ test('unchanged rejected candidate cannot quarantine stable fallback',async t=>{
  assert.equal(f.versions.list().length,1);const next=select(f,'unchanged');assert.ok(next);next.complete('verified');
 });
 
+test('next natural selection recovers durable completion after wrapper lost its closure',async t=>{
+ const f=setup(t);const {issueId}=observe(f);await idle(f);const run=select(f,'lost-completion');
+ f.db.exec("CREATE TRIGGER fail_pointer BEFORE UPDATE ON rsi_version_pointers BEGIN SELECT RAISE(ABORT,'pointer failure'); END");
+ assert.throws(()=>run.complete('verified'),/pointer failure/);f.db.exec('DROP TRIGGER fail_pointer');
+ const next=select(f,'recover-next');assert.equal(f.store.get(issueId).status,'promoted');
+ assert.equal(next.lease.version.id,run.lease.version.id);next.complete('verified');
+ assert.equal(f.db.prepare('SELECT COUNT(*) n FROM rsi_version_pins').get().n,0);
+});
+
 test('changed contract after restart cannot select old approved stable',async t=>{
  const f=setup(t);observe(f);await idle(f);select(f,'trial').complete('verified');
  const restarted=new ImprovementCoordinator({db:f.db,store:f.store,versions:f.versions,control:f.control,enabled:()=>true});

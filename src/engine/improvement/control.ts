@@ -47,6 +47,11 @@ export class ImprovementControl {
 	private attempts = new Map<string, Attempt>();
 	private daily = { count: 0, resetAt: 0 };
 	private busy = false;
+	private foregroundProbe?: () => boolean;
+	setForegroundProbe(probe: () => boolean): void { this.foregroundProbe = probe; }
+	private foregroundBusy(): boolean {
+		try { return this.busy || this.foregroundProbe?.() === true; } catch { return true; }
+	}
 	private lastResult?: JobResult;
 	private restored = false;
 	private storageFailed = false;
@@ -100,13 +105,13 @@ export class ImprovementControl {
 	}
 	status() {
 		return { enabled: this.enabled && !this.disposed, generation: this.generation,
-			running: !!this.active, queued: this.queue.length, foregroundBusy: this.busy,
+			running: !!this.active, queued: this.queue.length, foregroundBusy: this.foregroundBusy(),
 			jobsInWindow: this.daily.count, storageFailed: this.storageFailed, lastResult: this.lastResult ? { ...this.lastResult } : undefined };
 	}
 	/** Explicit idle/event tick; callers own the recovery timer. */
 	tick(): void { this.kick(); }
 	private kick(): void {
-		if (!this.enabled || this.disposed || this.active || this.busy || !this.queue.length) return;
+		if (!this.enabled || this.disposed || this.active || this.foregroundBusy() || !this.queue.length) return;
 		const now = this.now();
 		if (now >= this.daily.resetAt) this.daily = { count: 0, resetAt: now + 86_400_000 };
 		if (this.daily.count >= this.budget.maxJobsPerDay) return;

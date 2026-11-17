@@ -723,8 +723,8 @@ async function main(): Promise<void> {
 	});
 	engine.setComputerService(computer);
 	// Model/foreground work has priority; resident background processes do not starve optimization.
+	improvementControl.setForegroundProbe(() => !engine.isIdle() || improvementRuns.snapshot().some(run => !run.background));
 	const improvementTick = setInterval(() => {
-		improvementControl.setForegroundBusy(!engine.isIdle() || improvementRuns.snapshot().some(run => !run.background));
 		improvementControl.tick();
 	}, 1000);
 	improvementTick.unref();
