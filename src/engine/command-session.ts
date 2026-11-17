@@ -1,6 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createChunkDecoder } from "./chunk-decoder.js";
+import type { ProcessLogObserver } from "./improvement/process-observation-oracle.js";
 
 const MAX_LOG_BYTES = 256_000;
 const MAX_PAGE_BYTES = 32_000;
@@ -26,6 +27,7 @@ export class CommandSession {
 		private readonly child: ChildProcess,
 		readonly timeoutSec: number,
 		private readonly killTree: (pid: number | undefined) => void,
+		private readonly observer?: ProcessLogObserver,
 	) {
 		this.completed = new Promise((resolve) => { this.resolveCompleted = resolve; });
 		this.started = new Promise((resolve) => {
@@ -45,7 +47,10 @@ export class CommandSession {
 			stream?.once("end", () => this.append(decoder.end()));
 		}
 		// close follows drained stdout/stderr; exit can lose the final output.
-		child.once("close", (code) => this.finish("exited", code));
+		child.once("close", (code) => {
+			this.finish("exited", code);
+			try { this.observer?.closed(); } catch { /* Passive observation cannot break supervision. */ }
+		});
 		this.runtimeTimer = timeoutSec > 0 ? setTimeout(() => this.stop("timed_out"), timeoutSec * 1000) : undefined;
 	}
 
@@ -58,6 +63,7 @@ export class CommandSession {
 		const combined = Buffer.concat([this.log, chunk]);
 		// Copy the retained tail so discarded buffers can be reclaimed.
 		this.log = Buffer.from(combined.subarray(Math.max(0, combined.length - MAX_LOG_BYTES)));
+		try { this.observer?.append(text); } catch { /* Passive observation cannot break supervision. */ }
 	}
 
 	private finish(status: CommandStatus, code: number | null): void {
