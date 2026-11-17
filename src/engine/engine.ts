@@ -3617,11 +3617,6 @@ export class EmployeeEngine implements EmployeeRuntime {
 		}
 	}
 
-	/**
-	 * Assemble the system prompt as it WOULD be with `rules` — same inputs as the
-	 * live session build, so a `prompt_includes` case measures the real article and
-	 * not a hand-made approximation of it.
-	 */
 	/** Hash only: credentials and supplier configuration never enter evaluation receipts as plaintext. */
 	private evaluationContext(): string {
 		const cfg = this.config.all();
@@ -3636,14 +3631,7 @@ export class EmployeeEngine implements EmployeeRuntime {
 			browserEnabled: true, schedulerEnabled: true, documentsEnabled: true, filesystemEnabled: true, reportsEnabled: true, downloadsEnabled: true, rules });
 	}
 
-	/**
-	 * The prompt parts for a conversation — the SINGLE assembly path, shared by the
-	 * live session build and by prompt-lab evaluation. Sharing it is not tidiness:
-	 * an evaluator that assembles a slightly different prompt than production
-	 * measures the wrong article, and every score it produces is a lie.
-	 *
-	 * `rulesOverride` (used only by the lab) replaces prompt.rules for this call.
-	 */
+	/** Live conversation context. The lab uses a separate declared fixture without production data. */
 	private promptPartsFor(conversationId: string, rulesOverride?: string) {
 		const cfg = this.config.all();
 		const disabled = new Set(cfg.skills?.disabled ?? []);

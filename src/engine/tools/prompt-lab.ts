@@ -33,7 +33,7 @@ export interface PromptLabDeps {
 	onConfigChanged: () => void;
 	/** Runs one isolated turn with a candidate rules text (engine-provided). */
 	runTurn: (input: string, variantText: string) => Promise<string>;
-	/** Assembles the system prompt as it would be with a candidate applied. */
+	/** Assembles the declared evaluation fixture with candidate rules, without production context. */
 	buildPrompt: (variantText: string) => string;
 	evaluationContext?: () => string;
 }

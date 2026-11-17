@@ -55,3 +55,20 @@ Single optimization job per profile; initial maximum two candidates per issue pe
 6. Limited natural task observation before wider adoption. Offline fixtures are not claims of production improvement; do not enable deployment/prod writes without authorization.
 
 All changes stay in independent branches and reviewed OPEN PRs. No automatic merge/release. Run relevant behavior tests, full test:all, typecheck and verify:immutable; report existing failures honestly.
+
+## Implementation evidence checkpoint (2026-11-17)
+
+This is a progress matrix, not full acceptance. Frozen implementation `d085d09` passed all 162 suites (2011 reported tests), typecheck, immutable verification (16 unchanged regions), and build. A prior attempt was interrupted by the tool wrapper timeout and was not counted as passed. Focused independent source rereview found the three recovery/registration blockers resolved; it did not run tests.
+
+| Area | Implemented behavior | Evidence and remaining boundary |
+| --- | --- | --- |
+| Prompt lab | Input-specific scoring, frozen receipts, stale/unevaluated apply refusal, transactional history/config | Fixture prompt omits live memory, skills, persona and extra instructions; reply evaluation has no tools. It does not prove full live prompt equivalence. Global rule apply still uses the existing explicit administrator action. |
+| Process lifetime | Shared actual-start/close observation, separate process/business outcomes, private per-run parameter files | Real child-process and registered-tool tests cover background lifetime and cleanup. Unknown restart files/pins are retained conservatively. |
+| Control | Default-off profile setting, persistent budgets/generation, single optimizer, live foreground check | Disable invalidates pending adoption; current business versions remain pinned. Capacity exhaustion stops new work. |
+| Versions and recovery | Immutable bundles, scope-bound quarantine, trial/promotion, failed-ancestor rollback, persisted settlement recovery | Fault injection covers lost completion closures, corrupted predecessors and late failures across generations. No business replay or side-effect undo. |
+| Document metadata presentation | Natural observation, bounded policy candidate, exact typed projection oracle, trial/reuse/rollback | Registered list_documents test uses one query per request. Offline representative UTF-8 bytes decrease; token cost, latency and user preference remain unmeasured. |
+| Directory reads | Bounded metadata concurrency and offline fixture evaluation | Recommendation only: no trustworthy natural completeness oracle for a concurrently changing filesystem. No automatic trial/promotion. |
+| Workflow policies | Closed data interpreter and frozen multidimensional cases | Fixture-only evidence; this is not a production script sandbox or completed long-wait/reliability pilot. |
+| Settings UI | Enable/save, disable, rollback while disabled, samples, stale-status warning | Real React UI in a browser with mocked IPC. Packaged Electron integration and app-restart persistence are not established by this UI test. |
+
+Outstanding acceptance remains script/skill continuous execution and a business reliability or safety pilot with an independent natural oracle, followed by integrated validation and reviewed OPEN PR delivery. No production RSI activation, merge or release has occurred.
