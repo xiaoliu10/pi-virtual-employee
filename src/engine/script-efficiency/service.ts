@@ -43,7 +43,10 @@ export class ScriptEfficiencyService {
     path = resolve(path);
     if (extname(path).toLowerCase() !== '.py' || path === this.store.root || path.startsWith(this.store.root + sep) ||
         /(?:^|[/\\])(?:\.git|\.ssh|\.aws|\.config|node_modules)(?:[/\\]|$)/.test(path) ||
+        // Protected roots on BOTH platforms regardless of runtime OS (review F9):
+        // the POSIX list alone was a functional no-op on Windows, the primary target.
         /^\/(?:etc|usr|bin|sbin|System|Library|proc|sys|dev)(?:\/|$)/.test(path) ||
+        /^[a-zA-Z]:[\\/](?:Windows|Program Files|Program Files \(x86\)|ProgramData)(?:[\\/]|$)/i.test(path) ||
         (this.opts.allowedScript && !this.opts.allowedScript(path))) throw new Error('unsupported-path');
     rejectSymlinks(path);
     const stat = fs.statSync(path);
@@ -89,7 +92,10 @@ export class ScriptEfficiencyService {
           if (version) this.pendingRollbacks.set(snap.path, version);
         } else if (this.enabled() && epoch === this.epoch) this.enqueue(snap, epoch);
         const rollback = this.pendingRollbacks.get(snap.path);
-        if (!count && rollback) {
+        // Restore ONLY on a failed non-skipped finish (review F8): a later ok
+        // run must not consume the armed rollback, and a skipped (refused/
+        // aborted) run leaves it armed for the next real failure.
+        if (!count && rollback && !result.ok) {
           this.pendingRollbacks.delete(snap.path);
           this.restore(rollback, 'later-natural-run-failed');
         }
@@ -99,7 +105,9 @@ export class ScriptEfficiencyService {
     } };
   }
   status() {
-    return { enabled: this.enabled(), running: this.worker, queued: this.queue.length, recent: this.store.peek() };
+    // peekIncludingStored keeps rollback ids discoverable after a restart with
+    // the switch OFF (review F1) without breaking the never-enabled zero-IO contract.
+    return { enabled: this.enabled(), running: this.worker, queued: this.queue.length, recent: this.store.peekIncludingStored() };
   }
   private record(snap: Snapshot, state: string, reason: string, evidence: string[] = [], durationMs?: number, id: string = randomUUID()): void {
     this.store.add({ id, script: basename(snap.path), state, reason, hash: snap.hash, timestamp: this.now(),
@@ -179,6 +187,7 @@ export class ScriptEfficiencyService {
     atomicWrite(job.path, candidate, current.mode);
     version.state = 'applied';
     this.store.save();
+    this.store.prune();
     // Fixed evidence only: analyzer strings may contain source or credentials.
     this.record(job, 'applied', 'verified-constrained-transformation', ['independent-verifier-ok', 'baseline-sha256-matched', 'no-active-runs'], undefined, id);
   }
@@ -192,6 +201,7 @@ export class ScriptEfficiencyService {
     if (this.active.has(version.path) || this.snapshot(version.path).hash !== version.candidateHash) return { ok: false, reason: 'current-hash-mismatch' };
     atomicWrite(version.path, baseline, version.mode);
     version.state = 'rolled-back'; this.store.save();
+    this.store.prune();
     this.record(snap, 'rolled-back', reason, ['candidate-sha256-matched'], undefined, version.id);
     this.changed();
     return { ok: true };

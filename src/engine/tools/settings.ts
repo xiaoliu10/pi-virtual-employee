@@ -241,7 +241,10 @@ export function createManageSettingsTool(deps: SettingsToolDeps): AgentTool {
 			if (action === "rsi_status" || action === "rsi_rollback") {
 				if (!deps.scriptEfficiency) return refuse("脚本自动优化服务未装配（本环境不支持）。");
 				if (action === "rsi_status") {
-					const gate = requireSingleChatActor(deps);
+					// Admin-read (no confirmation demanded), per design doc: script
+					// basenames/hashes are workload metadata, not for every verified
+					// single-chat viewer (review F2). Writes (rollback) stay confirmed-admin.
+					const gate = requireConfirmedAdmin(deps, { needConfirmation: false });
 					if ("content" in gate) return gate;
 					let text = JSON.stringify(deps.scriptEfficiency.status(), null, 1);
 					if (text.length > MAX_VALUE_CHARS) text = text.slice(0, MAX_VALUE_CHARS) + "…（已截断）";

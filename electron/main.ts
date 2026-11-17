@@ -490,6 +490,13 @@ async function main(): Promise<void> {
 		pythonCommand: process.platform === "win32" ? "python" : "python3",
 		enabled: () => config.all().rsi?.scriptEfficiency?.enabled === true,
 		subscribe: (listener) => config.subscribe(listener),
+		// Never optimize scripts that ship with the app itself (review F9: the
+		// generic blocklist is path-based; this pins OUR install roots).
+		allowedScript: (candidate) => {
+			const normalized = candidate.toLowerCase();
+			const resources = process.resourcesPath ? process.resourcesPath.toLowerCase() : "";
+			return !(resources && normalized.startsWith(resources)) && !normalized.startsWith(__dirname.toLowerCase());
+		},
 	});
 	const history = new HistoryStore(db);
 	// CCL ledger (P1 WorkSession wiring): the engine commits work:<id> turns and

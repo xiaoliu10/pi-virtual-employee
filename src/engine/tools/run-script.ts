@@ -185,11 +185,18 @@ export function createRunScriptTool(deps: RunScriptDeps): AgentTool {
 			const rsi = await rsiPending;
 			if (rsi) {
 				const refused = result.refused === true;
+				// No-verdict outcomes (review F5/F6): a spawn failure means the script
+				// NEVER started (environment breakage, not a failing optimization),
+				// and status=exited with code=null is an EXTERNAL kill surfacing
+				// through CommandSession — neither is natural-run evidence, so both
+				// release the lease without recording, enqueuing, or arming rollback.
 				const killed = result.status === "killed";
+				const externallyKilled = result.status === "exited" && result.code === null;
+				const skipped = refused || killed || result.status === "failed" || externallyKilled;
 				rsi.finish({
-					ok: !refused && !killed && result.status !== "failed" && result.status !== "timed_out" && !(result.status === "exited" && (result.code ?? 0) !== 0),
+					ok: !skipped && (result.status === "running" || (result.status === "exited" && result.code === 0)),
 					durationMs: Date.now() - rsiStartedAt,
-					skipped: refused || killed,
+					skipped,
 				});
 			}
 			const preamble =

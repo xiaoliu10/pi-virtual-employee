@@ -217,6 +217,78 @@ test("refused/killed runs (skipped finish) record nothing and release the lease"
 	service.dispose();
 });
 
+test("restart with switch OFF: persisted records stay discoverable and rollback still works (review F1)", async () => {
+	const config = makeConfig();
+	const rootDir = join(dir, `storage-restart-${Math.random().toString(36).slice(2, 8)}`);
+	const first = new ScriptEfficiencyService({
+		rootDir,
+		analyzerPath,
+		pythonCommand: "python3",
+		enabled: () => config.all().rsi.scriptEfficiency.enabled === true,
+		subscribe: (listener) => config.subscribe(listener),
+	});
+	const source = fixtureSource();
+	const script = makeScript("restart.py", source);
+	config.update({ rsi: { scriptEfficiency: { enabled: true } } });
+	const handle = await first.beginRun({ scriptPath: script, conversationId: "c1", runId: "r1" });
+	assert.ok(handle);
+	handle.finish({ ok: true, durationMs: 7 });
+	await waitFor(() => first.status().recent.some((r) => r.script === "restart.py" && r.state === "applied"), 20_000, "applied");
+	assert.ok(!readFileSync(script, "utf8").includes(sleepLine));
+
+	// "Restart": a brand-new service instance over the same storage, switch OFF
+	// (this is the state after an app restart with rsi disabled). status() must
+	// still surface the persisted records — otherwise the rollback id would be
+	// undiscoverable through the only product surface (manage_settings rsi_status).
+	first.dispose();
+	const restarted = new ScriptEfficiencyService({
+		rootDir,
+		analyzerPath,
+		pythonCommand: "python3",
+		enabled: () => false,
+	});
+	assert.equal(restarted.status().enabled, false);
+	const appliedRecord = restarted.status().recent.find((r) => r.script === "restart.py" && r.state === "applied");
+	assert.ok(appliedRecord?.id, "persisted recent must be visible while disabled after restart");
+	const rollback = await restarted.rollback(appliedRecord.id);
+	assert.equal(rollback.ok, true, "rollback must work while disabled (user ruling)");
+	assert.equal(readFileSync(script, "utf8"), source);
+	restarted.dispose();
+});
+
+test("armed rollback is not consumed by a later ok run (review F8)", async () => {
+	const config = makeConfig();
+	const service = makeService(config);
+	const source = fixtureSource();
+	const script = makeScript("armguard.py", source);
+	config.update({ rsi: { scriptEfficiency: { enabled: true } } });
+
+	const setup = await service.beginRun({ scriptPath: script, conversationId: "c1", runId: "r1" });
+	assert.ok(setup);
+	setup.finish({ ok: true, durationMs: 5 });
+	await waitFor(() => service.status().recent.some((r) => r.script === "armguard.py" && r.state === "applied"), 20_000, "applied");
+	const candidate = readFileSync(script, "utf8");
+
+	// Two overlapping runs: the first FAILS (arms the auto-rollback, lease still
+	// held by the second), the second SUCCEEDS. The armed rollback must survive
+	// the ok run (file stays candidate) and only fire on a real later failure.
+	const runA = await service.beginRun({ scriptPath: script, conversationId: "c1", runId: "rA" });
+	const runB = await service.beginRun({ scriptPath: script, conversationId: "c1", runId: "rB" });
+	assert.ok(runA && runB);
+	runA.finish({ ok: false, durationMs: 3 });
+	runB.finish({ ok: true, durationMs: 3 });
+	await new Promise((resolve) => setTimeout(resolve, 1200));
+	assert.equal(readFileSync(script, "utf8"), candidate, "a later OK run must not consume the armed rollback");
+
+	// The next genuine failure restores the baseline.
+	const runC = await service.beginRun({ scriptPath: script, conversationId: "c1", runId: "rC" });
+	assert.ok(runC);
+	runC.finish({ ok: false, durationMs: 2 });
+	await waitFor(() => service.status().recent.some((r) => r.script === "armguard.py" && r.state === "rolled-back" && r.reason === "later-natural-run-failed"), 20_000, "rollback on later failure");
+	assert.equal(readFileSync(script, "utf8"), source);
+	service.dispose();
+});
+
 test("natural failure after an applied candidate arms the automatic rollback", async () => {
 	const config = makeConfig();
 	const service = makeService(config);

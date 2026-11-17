@@ -10,9 +10,10 @@ import { build } from 'esbuild';
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)));
 const scratch = fs.realpathSync(await mkdtemp(join(tmpdir(), 'rsi-service-')));
-const bundle = join(scratch, 'service.mjs');
-await build({ entryPoints: [join(repo, 'src/engine/script-efficiency/service.ts')], outfile: bundle, bundle: true, platform: 'node', format: 'esm' });
+const bundle = join(scratch, 'service.js');
+await build({ entryPoints: [join(repo, 'src/engine/script-efficiency/service.ts'), join(repo, 'src/engine/script-efficiency/store.ts')], outdir: scratch, bundle: true, platform: 'node', format: 'esm' });
 const { ScriptEfficiencyService } = await import(pathToFileURL(bundle).href);
+const { VersionStore } = await import(pathToFileURL(join(scratch, 'store.js')).href);
 process.on('exit', () => fs.rmSync(scratch, { recursive: true, force: true }));
 const baseline = '# example.com\nimport time\ntime.sleep(2)\npage.wait_for_selector("ready", timeout=3000)\n';
 const candidate = baseline.replace('time.sleep(2)', '');
@@ -44,13 +45,18 @@ test('default off performs zero file IO and no callbacks/analyzer', async () => 
   let calls = 0;
   const service = new ScriptEfficiencyService({ rootDir: '/missing', analyzerPath: '/missing', enabled: () => false,
     allowedScript: () => { calls++; return true; }, analyze: async () => { calls++; throw Error(); } });
-  const names = ['lstatSync', 'statSync', 'readFileSync', 'mkdirSync', 'realpathSync', 'existsSync', 'writeFileSync'];
+  // existsSync is deliberately NOT stubbed: beginRun (the disabled path) must
+  // not touch the filesystem at all, but status() is allowed ONE stat of the
+  // store root so persisted records stay discoverable after a restart with the
+  // switch off (review F1) — it must not create anything or read targets.
+  const names = ['lstatSync', 'statSync', 'readFileSync', 'mkdirSync', 'realpathSync', 'writeFileSync'];
   const originals = new Map(names.map(name => [name, fs[name]]));
   try {
     for (const name of names) fs[name] = () => { throw Error('unexpected IO'); };
     syncBuiltinESMExports();
     assert.equal(await service.beginRun({ scriptPath: '/missing.py', conversationId: 'test', runId: 'test' }), undefined);
     assert.deepEqual(service.status(), { enabled: false, running: false, queued: 0, recent: [] });
+    assert.equal(fs.existsSync('/missing'), false, 'status must not have created the storage root');
     assert.equal(calls, 0);
   } finally { for (const [name, original] of originals) fs[name] = original; syncBuiltinESMExports(); service.dispose(); }
 });
@@ -108,7 +114,11 @@ test('later natural failure rolls back only candidate hash, waits for active lea
   const f = fixture(); await apply(f);
   const failing = await f.begin(), concurrent = await f.begin();
   failing.finish({ ok: false, durationMs: 1 }); assert.equal(f.text(), candidate);
-  concurrent.finish({ ok: true, durationMs: 1 }); await f.done(); assert.equal(f.text(), baseline);
+  // Review F8 (user ruling): a later OK run must NOT consume the armed
+  // rollback — only a genuine later FAILED run triggers the restore.
+  concurrent.finish({ ok: true, durationMs: 1 }); await f.done(); assert.equal(f.text(), candidate);
+  const later = await f.begin(); later.finish({ ok: false, durationMs: 1 }); await f.done();
+  assert.equal(f.text(), baseline);
   assert.ok(f.service.status().recent.some(r => r.reason === 'later-natural-run-failed')); f.service.dispose();
 });
 
@@ -184,4 +194,40 @@ test('hung analyzer CLI times out and releases worker', async () => {
   const started = Date.now();
   while (f.service.status().running && Date.now() - started < 12_000) await sleep(25);
   assert.equal(f.service.status().running, false); assert.equal(f.text(), baseline); f.service.dispose();
+});
+
+test('prune caps terminal versions per path and removes their copies, pending untouched (review F7)', async () => {
+  const dir = fs.mkdtempSync(join(scratch, 'prune-'));
+  const store = new VersionStore(join(dir, 'versions'));
+  const mkVersion = (id, path, state) => ({ id, path, baselineHash: 'b' + id, candidateHash: 'c' + id, mode: 0o750, timestamp: 1, state });
+  const idA = (i) => `aaaa${String(i).padStart(4, '0')}-1111-2222-3333-444444444444`;
+  // 12 terminal versions for path A (cap 10), 1 for path B, 1 pending for A.
+  for (let i = 0; i < 12; i++) {
+    const id = idA(i);
+    store.load().versions.push(mkVersion(id, '/x/a.py', 'applied'));
+    store.copy(id, 'baseline', 'baseline-' + i);
+    store.copy(id, 'candidate', 'candidate-' + i);
+  }
+  store.load().versions.push(mkVersion('bbbb0000-1111-2222-3333-444444444444', '/x/b.py', 'rolled-back'));
+  store.copy('bbbb0000-1111-2222-3333-444444444444', 'baseline', 'b-baseline');
+  const pendingId = 'ffff0000-1111-2222-3333-444444444444';
+  store.load().versions.push(mkVersion(pendingId, '/x/a.py', 'pending'));
+  store.copy(pendingId, 'baseline', 'p-baseline');
+  store.save();
+
+  store.prune(10);
+  const kept = store.load().versions;
+  const keptA = kept.filter((v) => v.path === '/x/a.py' && v.state === 'applied');
+  assert.equal(keptA.length, 10, 'terminal versions per path capped at 10');
+  assert.equal(kept.some((v) => v.id === pendingId), true, 'pending versions are never pruned');
+  assert.equal(kept.some((v) => v.path === '/x/b.py'), true, 'other paths untouched');
+  // The 2 oldest A versions had their copies removed; the survivors keep theirs.
+  assert.equal(fs.existsSync(join(dir, 'versions', idA(0) + '.baseline.py')), false);
+  assert.equal(fs.existsSync(join(dir, 'versions', idA(0) + '.candidate.py')), false);
+  assert.equal(fs.existsSync(join(dir, 'versions', idA(11) + '.baseline.py')), true);
+  assert.equal(fs.readFileSync(join(dir, 'versions', pendingId + '.baseline.py'), 'utf8'), 'p-baseline');
+  // Second prune is a no-op.
+  const snapshot = JSON.stringify(store.load().versions);
+  store.prune(10);
+  assert.equal(JSON.stringify(store.load().versions), snapshot);
 });
