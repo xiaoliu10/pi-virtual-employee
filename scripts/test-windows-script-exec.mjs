@@ -106,7 +106,7 @@ test("the command line carries the two PATHS but no parameter data", () => {
 	assert.ok(!cmd.includes("secret-value"));
 });
 
-test("run_script writes params.json (UTF-8) and passes ONLY its path", async () => {
+test("run_script writes private per-run JSON (UTF-8) and passes ONLY its path", async () => {
 	const userDataDir = mkdtempSync(join(tmpdir(), "ve-run-script-"));
 	const script = join(userDataDir, "job.py");
 	const writes = [];
@@ -130,7 +130,8 @@ test("run_script writes params.json (UTF-8) and passes ONLY its path", async () 
 		// scripts in different folders never share a params file.
 		const dirName = paramDirName(script);
 		assert.match(dirName, /^job-[0-9a-f]{8}$/, `param dir must be stem+hash, got ${dirName}`);
-		const file = join(userDataDir, "script-params", dirName, "params.json");
+		assert.match(seen.runContext.runId, /^[0-9a-f-]{36}$/);
+		const file = join(userDataDir, "script-params", dirName, `${seen.runContext.runId}.json`);
 		const parsed = JSON.parse(readFileSync(file, "utf8"));
 		assert.deepEqual(parsed, { account: "user name with spaces", note: 'he said "hi"', n: 3 });
 
@@ -138,6 +139,13 @@ test("run_script writes params.json (UTF-8) and passes ONLY its path", async () 
 		assert.ok(seen, "run_command must be invoked");
 		assert.ok(seen.command.includes(file), `command must point at the param file: ${seen.command}`);
 		assert.ok(!seen.command.includes("user name with spaces"), "values must not reach argv");
+		await tool.execute("../../hostile-call-id", { script, params: { note: "second" } });
+		const second = join(userDataDir, "script-params", dirName, `${seen.runContext.runId}.json`);
+		assert.notEqual(second, file);
+		assert.deepEqual(JSON.parse(readFileSync(second, "utf8")), { note: "second" });
+		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), parsed);
+		assert.ok(seen.command.includes(second));
+		assert.ok(!second.includes("hostile-call-id"));
 		void writes;
 	} finally {
 		rmSync(userDataDir, { recursive: true, force: true });
