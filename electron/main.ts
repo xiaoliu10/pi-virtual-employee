@@ -61,6 +61,7 @@ import { ImprovementRuntime } from "../src/engine/improvement/runtime.js";
 import { ImprovementCoordinator } from "../src/engine/improvement/coordinator.js";
 import { VersionBundles } from "../src/engine/improvement/versions.js";
 import { createDirectoryImprovementHook } from "../src/engine/improvement/directory-adapter.js";
+import { createCatalogImprovementHook } from "../src/engine/improvement/catalog-adapter.js";
 import { ImprovementControl } from "../src/engine/improvement/control.js";
 import { ImprovementRunTracker } from "../src/engine/improvement/run-tracker.js";
 import { ParameterFileManager } from "../src/engine/improvement/parameter-files.js";
@@ -491,6 +492,7 @@ async function main(): Promise<void> {
 	const improvementStore = new ImprovementStore(db);
 	const improvementVersions = new VersionBundles({ db, rootDir: path.join(realpathSync(userData), "improvement-versions") });
 	const improvementCoordinator = new ImprovementCoordinator({ db, store: improvementStore, versions: improvementVersions, control: improvementControl, enabled: () => config.all().rsi.enabled });
+	const catalogPresentation = createCatalogImprovementHook({ coordinator: improvementCoordinator, enabled: () => config.all().rsi.enabled });
 	const improvementRuntime = new ImprovementRuntime({ config, store: improvementStore, control: improvementControl, runs: improvementRuns, coordinator: improvementCoordinator });
 	ipcMain.handle("improvement:status", () => improvementRuntime.status());
 	ipcMain.handle("improvement:rollback", (_event, issueId: string) => improvementRuntime.rollback(issueId));
@@ -678,6 +680,7 @@ async function main(): Promise<void> {
 		userDataDir: userData,
 		runObserver: improvementRuns,
 		parameterFiles: scriptParameterFiles,
+		catalogPresentation,
 		improvementStatus: () => improvementRuntime.status(),
 		improvementRollback: id => improvementRuntime.rollback(id),
 	}, {

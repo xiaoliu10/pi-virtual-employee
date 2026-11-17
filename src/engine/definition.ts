@@ -139,6 +139,7 @@ export interface ToolSetOptions {
 	/** Actual shell lifetime events, including background completion. */
 	runObserver?: RunObserver;
 	parameterFiles?: import("./improvement/parameter-files.js").RunParameterFiles;
+	catalogPresentation?: ReturnType<typeof import("./improvement/catalog-adapter.js").createCatalogImprovementHook>;
 	improvementStatus?: () => unknown;
 	improvementRollback?: (issueId: string) => { ok: boolean; reason?: string };
 	/**
@@ -328,7 +329,7 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 	if (options.browserEnabled && options.downloadsEnabled)
 		tools.push(...guardAll("browser", createDownloadTools(options.downloadService, options.browser, () => options.conversationId)));
 	if (options.documentsEnabled)
-		tools.push(...guardAll("documents", createDocumentTools(options.documents, options.conversationId, options.resolveFileSender)));
+		tools.push(...guardAll("documents", createDocumentTools(options.documents, options.conversationId, options.resolveFileSender, options.catalogPresentation)));
 	if (options.filesystemEnabled) tools.push(...guardAll("filesystem", createFilesystemTools(options.filesystem, options.conversationId)));
 	if (options.workerTaskDetail) {
 		tools.push(guarded("telemetry", createWorkerTaskDetailTool(options.workerTaskDetail)));

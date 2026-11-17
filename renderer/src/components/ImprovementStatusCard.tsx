@@ -4,11 +4,12 @@ import type { ImprovementStatus } from "../../../src/engine/improvement/runtime"
 
 const states: Record<string, string> = {
 	observed: "已发现", diagnosed: "已诊断", candidate: "候选已生成", evaluating: "验证中",
-	eligible: "等待试用", trial: "试用中", promoted: "已应用", rejected: "验证未通过",
+	eligible: "离线验证通过", trial: "试用中", promoted: "已应用", rejected: "验证未通过",
 	quarantined: "已隔离", cancelled: "已取消", "rolled-back": "已回退",
 };
 const diagnostics: Record<string, string> = {
 	"run-evidence-unavailable": "运行记录暂时无法保存", "terminal-evidence-unavailable": "执行结果暂时无法保存",
+	"telemetry-evidence-unavailable": "任务诊断记录暂时无法保存",
 	"history-unavailable": "历史记录暂时无法读取", "recovery-unavailable": "版本回退暂时无法完成，请检查运行记录",
 };
 
@@ -63,8 +64,9 @@ export function ImprovementStatusCard() {
 				<div className="text-xs font-medium text-slate-600">最近发现与改进</div>
 				{status.issues.length === 0 ? <p className="mt-2 text-xs text-slate-500">尚无改进记录；这不代表所有任务都已验证通过。</p>
 					: <ul className="mt-2 space-y-3">{status.issues.slice(0, 5).map(issue => <li key={issue.id} className="text-xs">
-						<div className="flex items-start justify-between gap-3"><span className="break-words text-slate-700">{issue.title}</span><span className="shrink-0 text-slate-500">{states[issue.state] ?? issue.state}</span></div>
+						<div className="flex items-start justify-between gap-3"><span className="break-words text-slate-700">{issue.title}</span><span className="shrink-0 text-slate-500">{issue.reason === "offline-only-no-trustworthy-natural-oracle" ? "仅建议：缺少业务验收" : states[issue.state] ?? issue.state}</span></div>
 						<div className="mt-1 text-slate-500">发现 {issue.detections} 次 · {issue.evidenceRefs.length} 条证据引用</div>
+						{status.deployments?.filter(d => d.issueId === issue.id).map(d => <p key={d.versionId} className="mt-1 text-slate-500">实际验收样本：通过 {d.naturalSamples.passed ?? 0} · 失败 {d.naturalSamples.failed ?? 0} · 未知 {d.naturalSamples.unknown ?? 0}</p>)}
 						{(issue.state === "trial" || issue.state === "promoted") && <button type="button" disabled={rollingBack !== null} onClick={() => { void rollback(issue.id); }} className="mt-2 rounded border border-slate-300 bg-white px-2 py-1 text-slate-700 disabled:opacity-50">{rollingBack === issue.id ? "回退中…" : "回退改进"}</button>}
 					</li>)}</ul>}
 			</div>
