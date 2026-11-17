@@ -107,7 +107,7 @@ export function createDirectoryImprovementAdapter(scope: Scope): ImprovementAdap
  const contract: FrozenImprovementContract = Object.freeze({ id: "directory-listing-v1", family: FAMILY, scope: Object.freeze({ ...scope }),
   environmentHash: ENVIRONMENT, dimension: "efficiency", targetKind: "workflow", cases: CASES });
  return {
-  contract, baseline: artifact(1),
+  contract, baseline: artifact(1), naturalTrialSupported: false,
   collect(evidence, versionId) { const token = Object.freeze({}); tokens.set(token, { evidence, versionId }); return token; },
   async produce({ signal }) { signal.throwIfAborted(); return artifact(4); },
   async evaluate({ baseline, candidate, signal }): Promise<IndependentEvaluation> {

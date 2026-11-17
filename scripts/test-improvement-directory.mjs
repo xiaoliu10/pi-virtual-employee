@@ -38,7 +38,7 @@ test('default sequential and explicit parallel outputs match; realpath escape ro
  await assert.rejects(fs.listDirectory(join(allowed,'escape'),true),/realpath-denied/);
  assert.throws(()=>fs.setDirectoryListingStrategy(8));
 });
-test('natural scoped lazy hook: disabled no registration, fixture eligibility, exact trial pin, unknown quarantines without replay',async t=>{
+test('natural scoped lazy hook: disabled no registration, offline recommendation never starts an unverifiable trial',async t=>{
  const db=new DatabaseSync(':memory:'),store=new ImprovementStore(db),control=new ImprovementControl();let enabled=false;
  const versions=new VersionBundles({db,rootDir:join(temp,'versions')});
  const coordinator=new ImprovementCoordinator({db,store,versions,control,enabled:()=>enabled});
@@ -51,9 +51,11 @@ test('natural scoped lazy hook: disabled no registration, fixture eligibility, e
  await fs.listDirectory(dir,false,{conversationId:'private conversation'});
  for(let n=0;n<2000&&control.status().running;n++)await new Promise(resolve=>setTimeout(resolve,5));
  assert.equal(control.status().running,false);
- const trial=versions.list().find(v=>v.roles.includes('trial'));assert.ok(trial,JSON.stringify(store.list()));
+ assert.equal(store.list()[0].status,'eligible');
+ assert.match(store.events(store.list()[0].id)[0].reason,/no-trustworthy-natural-oracle/);
+ assert.equal(versions.list().some(v=>v.roles.includes('trial')),false);
  const before=await fs.listDirectory(dir,false,{conversationId:'private conversation'});assert.equal(before.entries.length,8);
- assert.equal(versions.list().find(v=>v.id===trial.id).quarantined,true);
+ assert.equal(versions.list().some(v=>v.roles.includes('trial')),false);
  assert.equal(db.prepare('SELECT COUNT(*) n FROM rsi_version_pins').get().n,0);
  const persisted=JSON.stringify(db.prepare('SELECT * FROM improvement_issues').all());
  assert.ok(!persisted.includes('private conversation'));assert.ok(!persisted.includes(dir));

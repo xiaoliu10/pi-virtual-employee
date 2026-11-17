@@ -60,6 +60,7 @@ import { ImprovementStore } from "../src/db/improvement-store.js";
 import { ImprovementRuntime } from "../src/engine/improvement/runtime.js";
 import { ImprovementCoordinator } from "../src/engine/improvement/coordinator.js";
 import { VersionBundles } from "../src/engine/improvement/versions.js";
+import { createDirectoryImprovementHook } from "../src/engine/improvement/directory-adapter.js";
 import { ImprovementControl } from "../src/engine/improvement/control.js";
 import { ImprovementRunTracker } from "../src/engine/improvement/run-tracker.js";
 import { ParameterFileManager } from "../src/engine/improvement/parameter-files.js";
@@ -561,6 +562,7 @@ async function main(): Promise<void> {
 	// two-step authorized delete tool). No directory is pre-created here — the
 	// service just resolves the configured whitelist at call time.
 	const filesystem = new FileSystemService(config);
+	filesystem.setImprovementCoordinator(createDirectoryImprovementHook({ coordinator: improvementCoordinator, enabled: () => config.all().rsi.enabled }));
 	filesystem.addAllowedDir(inboundDir);
 	// The per-profile script workspace is writable by default (write_text_file):
 	// authoring a script must not require the user to first edit a whitelist.

@@ -329,7 +329,7 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 		tools.push(...guardAll("browser", createDownloadTools(options.downloadService, options.browser, () => options.conversationId)));
 	if (options.documentsEnabled)
 		tools.push(...guardAll("documents", createDocumentTools(options.documents, options.conversationId, options.resolveFileSender)));
-	if (options.filesystemEnabled) tools.push(...guardAll("filesystem", createFilesystemTools(options.filesystem)));
+	if (options.filesystemEnabled) tools.push(...guardAll("filesystem", createFilesystemTools(options.filesystem, options.conversationId)));
 	if (options.workerTaskDetail) {
 		tools.push(guarded("telemetry", createWorkerTaskDetailTool(options.workerTaskDetail)));
 	}

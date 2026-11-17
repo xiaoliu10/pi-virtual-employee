@@ -43,7 +43,7 @@ function formatDate(ms: number): string {
 	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-export function createFilesystemTools(filesystem: FileSystemService): AgentTool[] {
+export function createFilesystemTools(filesystem: FileSystemService, conversationId?: string): AgentTool[] {
 	const list: AgentTool = {
 		name: "list_directory",
 		label: "文件系统：列目录",
@@ -56,7 +56,7 @@ export function createFilesystemTools(filesystem: FileSystemService): AgentTool[
 		async execute(_toolCallId, params) {
 			const { path: dirPath, recursive } = params as { path: string; recursive?: boolean };
 			try {
-				const { entries, truncated } = await filesystem.listDirectory(dirPath, recursive === true);
+				const { entries, truncated } = await filesystem.listDirectory(dirPath, recursive === true, conversationId ? { conversationId } : undefined);
 				if (entries.length === 0) {
 					return { content: [{ type: "text", text: `目录 ${dirPath} 为空或没有可读条目。` }], details: { ok: true, count: 0 } };
 				}
