@@ -39,6 +39,8 @@ interface Registration { adapter: ImprovementAdapter; contract: FrozenImprovemen
 interface Deployment { issue: string; candidate: string; receipt: string; version: string; baseline: string; generation: number; family: string; scope: string; contract: string; environment: string }
 export interface ImprovementSelection {
 	lease: VersionLease;
+	/** Durable protection for new negative evidence, separate from the original natural sample. */
+	protectFailure(): void;
 	/** Call only at real completion, including background processes. */
 	complete(evidence: unknown): BusinessVerdict;
 }
@@ -56,7 +58,8 @@ export class ImprovementCoordinator {
 	private registrations = new Map<string, Registration>();
 	private activeIssues = new Set<string>();
 	constructor(private readonly deps: { db: DB; store: ImprovementStore; versions: VersionBundles; control: ImprovementControl; enabled: () => boolean }) {
-		deps.db.exec(`CREATE TABLE IF NOT EXISTS rsi_deployments(
+		deps.db.exec(`CREATE TABLE IF NOT EXISTS rsi_pending_protection(version TEXT PRIMARY KEY, family TEXT NOT NULL, scope TEXT NOT NULL);
+			CREATE TABLE IF NOT EXISTS rsi_deployments(
 			issue TEXT PRIMARY KEY,candidate TEXT NOT NULL,receipt TEXT NOT NULL,version TEXT NOT NULL UNIQUE,
 			baseline TEXT NOT NULL,generation INTEGER NOT NULL,family TEXT NOT NULL,scope TEXT NOT NULL,
 			contract TEXT NOT NULL,environment TEXT NOT NULL);
@@ -185,6 +188,7 @@ export class ImprovementCoordinator {
 		const reg = this.registrations.get(this.key(input.family, scopeKey(input.scope)));
 		if (!reg) return undefined;
 		if (this.deps.db.prepare("SELECT 1 FROM rsi_business_verdicts WHERE run=?").get(input.runId)) throw Error("completed-run-id-reused");
+		this.recoverProtection(reg);
 		this.reconcileAuthorization();
 		this.recoverSettlements(reg);
 		// Durable negative evidence blocks selection even when no verified rollback ancestor remains.
@@ -203,7 +207,13 @@ export class ImprovementCoordinator {
 		if (lease.version.environmentHash !== reg.contract.environmentHash || lease.version.contractHash !== reg.contractHash || lease.version.kind !== reg.contract.targetKind) { lease.release(); return undefined; }
 		let completed = false;
 		let verdict: BusinessVerdict | undefined;
-		return { lease, complete: evidence => {
+		return { lease, protectFailure: () => {
+			const deployment = this.deployment(lease.version.id);
+			if (!deployment) return; // Trusted baseline has no candidate deployment.
+			// Commit the negative signal before pointer recovery; a failed rollback must retain it.
+			this.deps.db.prepare("INSERT OR IGNORE INTO rsi_pending_protection VALUES(?,?,?)").run(deployment.version, deployment.family, deployment.scope);
+			this.recoverProtection(reg);
+		}, complete: evidence => {
 			if (completed) return { outcome: "unknown", evidenceRefs: [] };
 			if (!verdict) {
 				try { verdict = reg.adapter.verifyBusiness({ version: lease.version, evidence, contract: snapshot(reg.contract) }); }
@@ -213,6 +223,7 @@ export class ImprovementCoordinator {
 			}
 			// Persist the independent verdict before recovery; a failed pointer update must not erase evidence.
 			this.deps.db.prepare("INSERT OR IGNORE INTO rsi_business_verdicts VALUES(?,?,?,?,?,?)").run(input.runId, lease.version.id, reg.contractHash, verdict.outcome, JSON.stringify(verdict.evidenceRefs), Date.now());
+			this.recoverProtection(reg);
 			const deployment = this.deployment(lease.version.id);
 			if (deployment) this.settle(reg, deployment, verdict);
 			// On failure the pin and captured verdict remain for settlement retry, never business replay.
@@ -220,6 +231,16 @@ export class ImprovementCoordinator {
 			completed = true;
 			return verdict;
 		} };
+	}
+	private recoverProtection(reg: Registration): void {
+		const rows = this.deps.db.prepare("SELECT version FROM rsi_pending_protection WHERE family=? AND scope=? LIMIT 256").all(reg.contract.family, reg.scopeKey) as { version: string }[];
+		for (const row of rows) this.atomic(() => {
+			const d = this.deployment(row.version);
+			if (!d) throw Error("protective-deployment-missing");
+			const result = this.recoverDeployment(d, "late-invalid-output-protection");
+			if (!result.ok) throw Error(`protective-rollback-${result.reason}`);
+			this.deps.db.prepare("DELETE FROM rsi_pending_protection WHERE version=?").run(row.version);
+		});
 	}
 	private recoverSettlements(reg: Registration): void {
 		const pending = this.deps.db.prepare("SELECT b.run,b.version,b.contract,b.outcome,b.evidence FROM rsi_business_verdicts b JOIN rsi_version_pins p ON p.run=b.run WHERE p.family=? AND p.scope=? LIMIT 200").all(reg.contract.family, reg.scopeKey) as { run: string; version: string; contract: string; outcome: BusinessVerdict["outcome"]; evidence: string }[];

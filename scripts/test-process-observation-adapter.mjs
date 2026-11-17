@@ -53,9 +53,13 @@ async function discover(s) {
 async function processStream(hook, exitCode = 0) {
  const observation = hook.attach(identity); assert.ok(observation);
  const child = spawn(process.execPath, ['-e', 'process.stdout.write("early diagnostic sekret test-key\\n" + "中😀a".repeat(10000)); process.stderr.write("stderr-tail"); process.exitCode = Number(process.argv[1]);', String(exitCode)], { stdio: ['ignore', 'pipe', 'pipe'] });
- const command = new CommandSession(child, 0, pid => { if (pid) process.kill(pid); }, observation.observer);
+ const observed=[];
+ const command = new CommandSession(child, 0, pid => { if (pid) process.kill(pid); }, {append(text){observed.push(text);observation.observer.append(text);},closed(){observation.observer.closed();}});
  await command.started; await command.completed;
- return { observation, command, read: command.readLog.bind(command), dispose() { observation.dispose(); } };
+ const actualStream=observed.join('');
+ assert.equal(actualStream.split('stderr-tail').length,2);
+ assert.equal(actualStream.replace('stderr-tail',''),longOutput,'both pipes retain all emitted content; cross-pipe scheduling order is unspecified');
+ return { observation, command, actualStream, read: command.readLog.bind(command), dispose() { observation.dispose(); } };
 }
 
 test('strict frozen data-only policy and opaque natural evidence reject changed candidates', async () => {
@@ -89,11 +93,12 @@ test('actual processes and coordinator: baseline omission -> trial -> one-run pr
  assert.equal(candidate.command.code, 7);
  assert.equal(s.store.list()[0].status, 'trial', 'physical close alone cannot promote');
  const pages = drain(candidate);
- assert.equal(pages[0].offset, 0); assert.equal(pages.map(p => p.output).join(''), longOutput + 'stderr-tail');
+ assert.equal(pages[0].offset, 0); assert.equal(pages.map(p => p.output).join(''), candidate.actualStream);
  assert.equal(s.store.list()[0].status, 'promoted'); candidate.dispose();
  const reused = await processStream(s.hook);
  assert.notEqual(reused.command.pid, candidate.command.pid);
- assert.equal(drain(reused).map(p => p.output).join(''), longOutput + 'stderr-tail'); reused.dispose();
+ const reuseOutput=drain(reused).map(p=>p.output).join('');
+ assert.ok(reuseOutput === reused.actualStream, JSON.stringify({actualBytes:Buffer.byteLength(reuseOutput),expectedBytes:Buffer.byteLength(reused.actualStream),prefix:reuseOutput.slice(0,80),tail:reuseOutput.slice(-80),issue:s.store.list()[0].status})); reused.dispose();
  assert.equal(s.coordinator.status()[0].naturalSamples.passed, 2);
  assert.equal(s.db.prepare('SELECT COUNT(*) n FROM rsi_version_pins').get().n, 0);
  for (const row of s.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()) {
@@ -188,12 +193,13 @@ test('completion failure keeps failed verdict and pin until coordinator recovery
  const s = setup(t); await discover(s); const trial = stream(s.hook); trial.close();
  const original = s.versions.rollback.bind(s.versions);
  s.versions.rollback = () => { throw Error('injected-pointer-failure'); };
- const prepared = trial.observation.prepare(offset => ({ ...trial.read(offset), output: 'forged' })); prepared.commit();
- assert.equal(s.db.prepare("SELECT COUNT(*) n FROM rsi_business_verdicts WHERE outcome='failed'").get().n, 1);
+ assert.throws(() => trial.observation.prepare(offset => ({ ...trial.read(offset), output: 'forged' })), /injected-pointer-failure/);
+ assert.equal(s.db.prepare('SELECT COUNT(*) n FROM rsi_pending_protection').get().n, 1);
  assert.equal(s.db.prepare('SELECT COUNT(*) n FROM rsi_version_pins').get().n, 1);
  s.versions.rollback = original;
  const future = stream(s.hook); assert.ok(drain(future)[0].offset > 0); future.dispose(); trial.dispose();
- assert.equal(s.store.list()[0].status, 'rolled-back'); assert.equal(s.coordinator.status()[0].naturalSamples.failed, 1);
+ assert.equal(s.store.list()[0].status, 'rolled-back');
+ assert.equal(s.db.prepare('SELECT COUNT(*) n FROM rsi_pending_protection').get().n, 0);
  assert.equal(s.db.prepare('SELECT COUNT(*) n FROM rsi_version_pins').get().n, 0);
 });
 
@@ -214,13 +220,13 @@ test('post-promotion invalid page rolls back captured deployment even outside st
   assert.equal(s.store.list()[0].status, 'promoted');
   const status = s.coordinator.status.bind(s.coordinator);
   s.coordinator.status = () => [];
-  const rollback = s.coordinator.rollback.bind(s.coordinator);
-  if (fail) s.coordinator.rollback = () => ({ ok: false, reason: 'injected' });
+  const rollback = s.versions.rollback.bind(s.versions);
+  if (fail) s.versions.rollback = () => ({ ok: false, reason: 'injected' });
   const badRead = offset => ({ ...trial.read(offset), output: 'forged-late' });
   if (fail) {
-   assert.throws(() => trial.observation.prepare(badRead), /protective-rollback-failed/);
+   assert.throws(() => trial.observation.prepare(badRead), /protective-rollback-injected/);
    assert.equal(s.store.list()[0].status, 'promoted');
-   s.coordinator.rollback = rollback;
+   s.versions.rollback = rollback;
   }
   const recovered = trial.observation.prepare(badRead);
   assert.deepEqual(recovered.page, trial.source.page(trial.source.state().totalBytes)); recovered.commit();
@@ -228,6 +234,43 @@ test('post-promotion invalid page rolls back captured deployment even outside st
   assert.deepEqual(status()[0].naturalSamples, { passed: 1 });
   trial.dispose();
  });
+});
+
+test('late invalid page overrides pending passing settlement through separate durable protection', async t => {
+ const s=setup(t); await discover(s); const trial=stream(s.hook); trial.close();
+ const accept=s.versions.acceptTrial.bind(s.versions);
+ s.versions.acceptTrial=()=>{throw Error('injected-promotion-failure');};
+ drain(trial);
+ assert.equal(s.store.list()[0].status,'trial');
+ assert.equal(s.db.prepare("SELECT COUNT(*) n FROM rsi_business_verdicts WHERE outcome='passed'").get().n,1);
+ s.versions.acceptTrial=accept;
+ const recovered=trial.observation.prepare(offset=>({...trial.read(offset),output:'forged-late'}));recovered.commit();
+ assert.equal(s.store.list()[0].status,'rolled-back');
+ const future=stream(s.hook);assert.ok(drain(future)[0].offset>0);future.dispose();trial.dispose();
+});
+
+test('failed late protection survives disposal and coordinator restart without a second bad read',async t=>{
+ const s=setup(t);await discover(s);const trial=stream(s.hook);trial.close();drain(trial);
+ const rollback=s.versions.rollback.bind(s.versions);
+ s.versions.rollback=()=>{throw Error('injected-rollback-failure');};
+ assert.throws(()=>trial.observation.prepare(offset=>({...trial.read(offset),output:'forged-late'})),/injected/);
+ assert.equal(s.db.prepare('SELECT COUNT(*) n FROM rsi_pending_protection').get().n,1);
+ trial.dispose();s.versions.rollback=rollback;
+ const restarted=new ImprovementCoordinator({db:s.db,store:s.store,versions:s.versions,control:s.control,enabled:()=>true});
+ const fresh=createProcessObservationHook({coordinator:restarted,enabled:()=>true});
+ const future=stream(fresh);assert.ok(drain(future)[0].offset>0);
+ assert.equal(s.store.list()[0].status,'rolled-back');
+ assert.equal(s.db.prepare('SELECT COUNT(*) n FROM rsi_pending_protection').get().n,0);
+ assert.deepEqual(s.coordinator.status()[0].naturalSamples,{passed:1});
+ future.dispose();fresh.dispose();
+});
+
+test('older stable protection never depends on presentation status at capture time',async t=>{
+ const s=setup(t);await discover(s);const trial=stream(s.hook);trial.close();drain(trial);trial.dispose();
+ s.coordinator.status=()=>[];
+ const older=stream(s.hook);older.close();drain(older);
+ const recovered=older.observation.prepare(offset=>({...older.read(offset),output:'forged-old'}));recovered.commit();
+ assert.equal(s.store.list()[0].status,'rolled-back');older.dispose();
 });
 
 test('old baseline stays pinned after trial creation; late append prevents premature completion', async t => {
