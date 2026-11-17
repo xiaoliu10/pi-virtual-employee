@@ -36,6 +36,7 @@ export interface ImprovementAdapter {
 	verifyBusiness(input: { version: VersionInfo; evidence: unknown; contract: FrozenImprovementContract }): BusinessVerdict;
 }
 interface Registration { adapter: ImprovementAdapter; contract: FrozenImprovementContract; contractHash: string; scopeKey: string }
+const volatileProtection = new WeakMap<DB, Map<string, { family: string; scope: string }>>();
 interface Deployment { issue: string; candidate: string; receipt: string; version: string; baseline: string; generation: number; family: string; scope: string; contract: string; environment: string }
 export interface ImprovementSelection {
 	lease: VersionLease;
@@ -211,7 +212,9 @@ export class ImprovementCoordinator {
 			const deployment = this.deployment(lease.version.id);
 			if (!deployment) return; // Trusted baseline has no candidate deployment.
 			// Commit the negative signal before pointer recovery; a failed rollback must retain it.
-			this.deps.db.prepare("INSERT OR IGNORE INTO rsi_pending_protection VALUES(?,?,?)").run(deployment.version, deployment.family, deployment.scope);
+			let pending = volatileProtection.get(this.deps.db);
+			if (!pending) { pending = new Map(); volatileProtection.set(this.deps.db, pending); }
+			pending.set(deployment.version, { family: deployment.family, scope: deployment.scope });
 			this.recoverProtection(reg);
 		}, complete: evidence => {
 			if (completed) return { outcome: "unknown", evidenceRefs: [] };
@@ -233,6 +236,12 @@ export class ImprovementCoordinator {
 		} };
 	}
 	private recoverProtection(reg: Registration): void {
+		const pending = volatileProtection.get(this.deps.db);
+		for (const [version, binding] of pending ?? []) {
+			if (binding.family !== reg.contract.family || binding.scope !== reg.scopeKey) continue;
+			this.deps.db.prepare("INSERT OR IGNORE INTO rsi_pending_protection VALUES(?,?,?)").run(version, binding.family, binding.scope);
+			pending!.delete(version); // Durable row now owns retry even if rollback fails.
+		}
 		const rows = this.deps.db.prepare("SELECT version FROM rsi_pending_protection WHERE family=? AND scope=? LIMIT 256").all(reg.contract.family, reg.scopeKey) as { version: string }[];
 		for (const row of rows) this.atomic(() => {
 			const d = this.deployment(row.version);
