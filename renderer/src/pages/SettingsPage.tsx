@@ -9,6 +9,7 @@ import { ReportsSection } from "../components/ReportsSection";
 import { SkillsSection } from "../components/SkillsSection";
 import { ComputerSection } from "../components/ComputerSection";
 import { BrowserRuntimeCard } from "../components/BrowserRuntimeCard";
+import { ImprovementStatusCard } from "../components/ImprovementStatusCard";
 import { MAX_TIMEOUT_SEC, normalizeTimeoutSec } from "../../../src/shared/timeouts";
 
 /** One editable MCP server row in the settings page. Raw text fields hold
@@ -1281,6 +1282,8 @@ export function SettingsPage({ config, onChange, updater, onClose }: SettingsPag
 												<div><div className="text-sm font-medium text-slate-800">持续改进（RSI）</div><div className="mt-1 text-xs leading-relaxed text-slate-500">默认关闭。开启后持续改进可靠性、能力、安全、效率与交互，验证通过后自动应用。关闭停止新改进，运行中的任务继续；保留查询与回退能力。保存后生效，也可在管理员单聊中修改。</div></div>
 												<input aria-label="持续改进（RSI）" type="checkbox" checked={draft.rsi?.enabled === true} onChange={event => setRsiEnabled(event.target.checked)} className="h-5 w-5 shrink-0 accent-blue-500" />
 											</label>
+
+											<ImprovementStatusCard />
 
 											<Field label="无人值守自动更新" hint="仅 Windows 打包版生效。完全自动=发现新版本自动下载并在空闲时重启安装；仅下载=自动下载但不自动安装，等管理员确认（适合自动安装会卡死的机器）；关闭=仅提示。管理员也可在对话中通过 manage_update 切换。">
 												<select

@@ -56,6 +56,8 @@ import { TelemetryStore } from "../src/db/telemetry-store.js";
 import { ProposalStore } from "../src/engine/proposals.js";
 import { PromptLab } from "../src/db/prompt-lab.js";
 import { ImprovementBudgetStore } from "../src/db/improvement-budget.js";
+import { ImprovementStore } from "../src/db/improvement-store.js";
+import { ImprovementRuntime } from "../src/engine/improvement/runtime.js";
 import { ImprovementControl } from "../src/engine/improvement/control.js";
 import { ImprovementRunTracker } from "../src/engine/improvement/run-tracker.js";
 import { DocumentService } from "../src/documents/document-service.js";
@@ -480,7 +482,9 @@ async function main(): Promise<void> {
 	const config = new ConfigStore(db);
 	const improvementControl = new ImprovementControl({ storage: new ImprovementBudgetStore(db) });
 	const improvementRuns = new ImprovementRunTracker(count => improvementControl.setForegroundBusy(count > 0));
-	const unsubscribeImprovementConfig = config.subscribe(cfg => improvementControl.setEnabled(cfg.rsi.enabled));
+	const improvementStore = new ImprovementStore(db);
+	const improvementRuntime = new ImprovementRuntime({ config, store: improvementStore, control: improvementControl, runs: improvementRuns });
+	ipcMain.handle("improvement:status", () => improvementRuntime.status());
 	const history = new HistoryStore(db);
 	// CCL ledger (P1 WorkSession wiring): the engine commits work:<id> turns and
 	// assembles their context from it; the work service reads the recovery brief.
@@ -663,6 +667,7 @@ async function main(): Promise<void> {
 		// Every run keeps its own parameter file through actual process completion.
 		userDataDir: userData,
 		runObserver: improvementRuns,
+		improvementStatus: () => improvementRuntime.status(),
 	}, {
 		timeoutMs: (initialCfg.general.requestTimeoutMin || 0) * 60_000,
 		kernel,
@@ -1693,8 +1698,7 @@ ${tailForProgress(decision.text)}`;
 	void startAcp();
 
 	app.on("will-quit", () => {
-		unsubscribeImprovementConfig();
-		improvementControl.dispose();
+		improvementRuntime.dispose();
 		try {
 			widgetServer?.closeAllConnections?.();
 			widgetServer?.close();

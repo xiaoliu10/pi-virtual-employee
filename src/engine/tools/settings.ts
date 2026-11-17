@@ -34,6 +34,7 @@ export interface SettingsToolDeps {
 	/** Marks cached sessions stale so prompt-affecting changes apply next turn. */
 	onConfigChanged?: () => void;
 	conversationId: string;
+	improvementStatus?: () => unknown;
 }
 
 /** Blocks that must go through their dedicated tools instead of raw writes. */
@@ -56,7 +57,7 @@ const MAX_VALUE_CHARS = 20_000;
 
 /** Root-block catalog for the list action (also the discovery surface for the model). */
 export const ROOT_CATALOG: Record<string, string> = {
-	rsi: "持续改进（rsi.enabled，布尔，默认 false；管理员单聊通过 set rsi.enabled true/false 开关，沿用现有确认策略，保存立即生效。开启后在授权范围内自动发现问题、生成候选、评测和推广，覆盖可靠性、能力、安全、效率与体验；验证不足保留稳定版本。关闭取消未应用候选，不中断业务；可查询和回退。内核、权限、验收标准和发版不允许自动修改；旧脚本优化开关及导入配置不授予本功能权限）",
+	rsi: "持续改进（rsi.enabled，布尔，默认 false；管理员单聊通过 set rsi.enabled true/false 开关，沿用现有确认策略，保存立即生效。开启后在授权范围内自动发现问题、生成候选、评测和推广，覆盖可靠性、能力、安全、效率与体验；验证不足保留稳定版本。关闭取消未应用候选，不中断业务；可查询和回退。内核、权限、验收标准和发版不允许自动修改；旧脚本优化开关及导入配置不授予本功能权限。action=rsi_status 查看活动、问题、运行与诊断，仅管理员单聊可读）",
 	model: "模型供应商与默认模型（suppliers/defaultSupplierId/defaultModelId；每个 supplier 条目内还有 per-model 覆盖：modelImage/modelContextWindow/modelMaxTokens/modelThinkingLevel（思考档位 off/minimal/low/medium/high/xhigh/max，推理模型配 high/xhigh；进度汇报与主回合都跟随它，不支持的档位自动降级、非推理模型配 off），按 modelId 键值写入，如 model.suppliers.0.modelMaxTokens = {\"模型ID\": 32768}（单次输出上限：输出与输入共享上下文窗口，网关报 ContextWindowExceeded 且要求的 output 很大时就把它调小；不配时先查网关 model-info 接口（litellm /model/info），查不到才回退默认 32768）；改动错误会导致员工失联）；model.sessionAffinity（布尔，默认 true）= 会话亲和：每个模型请求带会话标识 header，同一会话粘同一上游以提升网关 prompt 缓存命中，false 关闭）",
 	identity: "员工身份（name/role/duty/serviceHours）",
 	im: "IM 渠道（im.enabled/channels[].appId/appSecret 等）",
@@ -218,7 +219,7 @@ export function createManageSettingsTool(deps: SettingsToolDeps): AgentTool {
 				? "注意修改 model 块（供应商/默认模型）有失联风险——配错将无法再通过对话恢复；切换前先核对该模型确在目标供应商 models 列表，核对无误且管理员已明确指示即可直接执行。"
 				: "注意修改 model 块（供应商/默认模型）有失联风险——配错将无法再通过对话恢复，请谨慎核对。"),
 		parameters: obj({
-			action: union([lit("list"), lit("get"), lit("dump"), lit("set")], {
+			action: union([lit("list"), lit("get"), lit("dump"), lit("set"), lit("rsi_status")], {
 				description: fullAccess
 					? "list=列出可配置块；get=读单个值；dump=按块列出全部配置项（敏感值自动打码）；set=写配置（完全访问开启，直接执行）"
 					: "list=列出可配置块；get=读单个值；dump=按块列出全部配置项（敏感值自动打码）；set=写配置（需确认）",
@@ -231,7 +232,14 @@ export function createManageSettingsTool(deps: SettingsToolDeps): AgentTool {
 			),
 		}, { open: true }),
 		async execute(_toolCallId, params) {
-			const { action } = params as { action: "list" | "get" | "dump" | "set"; path?: string; value?: unknown };
+			const { action } = params as { action: "list" | "get" | "dump" | "set" | "rsi_status"; path?: string; value?: unknown };
+			if (action === "rsi_status") {
+				const gate = requireConfirmedAdmin(deps, { needConfirmation: false });
+				if ("content" in gate) return gate;
+				if (!deps.improvementStatus) return refuse("持续改进状态服务未连接。");
+				const text = JSON.stringify(deps.improvementStatus(), null, 1);
+				return { content: [{ type: "text", text: text.length > MAX_VALUE_CHARS ? `${text.slice(0, MAX_VALUE_CHARS)}…（已截断）` : text }], details: { action } };
+			}
 
 			if (action === "list") {
 				const gate = requireSingleChatActor(deps);
