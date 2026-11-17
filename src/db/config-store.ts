@@ -226,6 +226,7 @@ export interface AppConfig {
 		/** On-receipt acknowledgement: instantly reply a short message before the (slow) model runs. */
 		ack: { enabled: boolean; text: string };
 	};
+	rsi: { scriptEfficiency: { enabled: boolean } };
 	general: {
 		autostart: boolean;
 		/** Conversation kernel (migration gray switch, design doc §12).
@@ -668,6 +669,7 @@ export interface AppConfig {
 }
 
 export const DEFAULTS: AppConfig = {
+	rsi: { scriptEfficiency: { enabled: false } },
 	model: { suppliers: [], defaultSupplierId: "", defaultModelId: "", sessionAffinity: true },
 	identity: { name: "客服小派", role: "虚拟客服", duty: "在线为客户提供专业、礼貌、高效的服务", serviceHours: "7×24h" },
 	im: { enabled: false, channels: [], ack: { enabled: true, text: "👍 收到，正在处理…" } },
@@ -855,6 +857,11 @@ function normalizeSecurity(merged: AppConfig): AppConfig["security"] {
 		adminFullAccess,
 		conversations: [...byConv.values()],
 	};
+}
+
+/** Script optimization is opt-in even for untrusted imported config. */
+function normalizeRsi(merged: AppConfig): AppConfig["rsi"] {
+	return { scriptEfficiency: { enabled: merged.rsi?.scriptEfficiency?.enabled === true } };
 }
 
 /** Normalize the restricted shell whitelist and runtime limit. */
@@ -1217,6 +1224,14 @@ function migrateLegacy(db: DB): Supplier | null {
 }
 
 export class ConfigStore {
+	private readonly listeners = new Set<() => void>();
+
+	/** Observe explicit writes synchronously after persistence; reads never notify. */
+	subscribe(listener: () => void): () => void {
+		this.listeners.add(listener);
+		return () => { this.listeners.delete(listener); };
+	}
+
 	constructor(private readonly db: DB) {}
 
 	all(): AppConfig {
@@ -1270,6 +1285,7 @@ export class ConfigStore {
 					kb: normalizeKbResearch({ ...merged.kb, external: normalizeExternalProviders(merged.kb.external) }),
 					security: normalizeSecurity(merged),
 					capabilities: normalizeCapabilities(merged),
+					rsi: normalizeRsi(merged),
 					computer: normalizeComputerConfig(merged.computer),
 				};
 				if (JSON.stringify(normalized) !== JSON.stringify(parsed)) this.persist(normalized);
@@ -1354,9 +1370,11 @@ export class ConfigStore {
 			kb: { ...merged.kb, external: normalizeExternalProviders(merged.kb.external) },
 			security: normalizeSecurity(merged),
 			capabilities: normalizeCapabilities(merged),
+			rsi: normalizeRsi(merged),
 			computer: normalizeComputerConfig(merged.computer),
 		};
 		this.persist(normalized);
+		for (const listener of [...this.listeners]) listener();
 		return normalized;
 	}
 
@@ -1382,9 +1400,11 @@ export class ConfigStore {
 			kb: { ...merged.kb, external: normalizeExternalProviders(merged.kb.external) },
 			security: normalizeSecurity(merged),
 			capabilities: normalizeCapabilities(merged),
+			rsi: normalizeRsi(merged),
 			computer: normalizeComputerConfig(merged.computer),
 		};
 		this.persist(normalized);
+		for (const listener of [...this.listeners]) listener();
 		return normalized;
 	}
 

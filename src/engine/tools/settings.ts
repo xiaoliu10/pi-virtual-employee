@@ -56,6 +56,7 @@ const MAX_VALUE_CHARS = 20_000;
 
 /** Root-block catalog for the list action (also the discovery surface for the model). */
 export const ROOT_CATALOG: Record<string, string> = {
+	rsi: "脚本自动优化（RSI）（rsi.scriptEfficiency.enabled，布尔，默认 false；开启后自动分析、验证并应用，验证失败保留旧版本，可回滚；关闭后停止新优化并丢弃未应用候选，不影响运行中任务）",
 	model: "模型供应商与默认模型（suppliers/defaultSupplierId/defaultModelId；每个 supplier 条目内还有 per-model 覆盖：modelImage/modelContextWindow/modelMaxTokens/modelThinkingLevel（思考档位 off/minimal/low/medium/high/xhigh/max，推理模型配 high/xhigh；进度汇报与主回合都跟随它，不支持的档位自动降级、非推理模型配 off），按 modelId 键值写入，如 model.suppliers.0.modelMaxTokens = {\"模型ID\": 32768}（单次输出上限：输出与输入共享上下文窗口，网关报 ContextWindowExceeded 且要求的 output 很大时就把它调小；不配时先查网关 model-info 接口（litellm /model/info），查不到才回退默认 32768）；改动错误会导致员工失联）；model.sessionAffinity（布尔，默认 true）= 会话亲和：每个模型请求带会话标识 header，同一会话粘同一上游以提升网关 prompt 缓存命中，false 关闭）",
 	identity: "员工身份（name/role/duty/serviceHours）",
 	im: "IM 渠道（im.enabled/channels[].appId/appSecret 等）",

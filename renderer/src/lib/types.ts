@@ -141,6 +141,7 @@ export interface KbConfig {
 }
 
 export interface AppConfig {
+	rsi: { scriptEfficiency: { enabled: boolean } };
 	model: ModelConfig;
 	identity: {
 		name: string;
