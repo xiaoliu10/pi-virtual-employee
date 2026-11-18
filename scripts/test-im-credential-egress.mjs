@@ -1138,3 +1138,81 @@ test("R6: a shape-masked non-grant param inside a verified url delivers masked, 
 	assert.notEqual(out, CREDENTIAL_WITHHELD_NOTICE, "masked delivery, not withhold");
 	assert.equal(gateOutboundText(out, "restricted"), out, "stable on recheck");
 });
+
+// ─── File-reference frame (field 2026-11-17, box agent) ───
+// The group reply 「…密码从 app_credential.txt 读取（`…`）…」 shipped a real password
+// verbatim: the label is followed by a FILE REFERENCE + retrieval verb, which is
+// neither a separator frame (密码：/密码是/重置成…) nor a covered verb-first frame
+// (用/拿/输入 + 密码). The value therefore never got captured and every layer
+// (mask loop, residue check, shape check) saw nothing. All values here synthetic.
+
+test("frame: 密码从 <file> 读取（`value`） is masked in place, not shipped", () => {
+	const text = "USER 是写死的。密码从 `app_credential.txt` 读取（`Zx7#qLm2!vRt`）。";
+	const out = gateOutboundText(text, "restricted");
+	assert.ok(!out.includes("Zx7#qLm2!vRt"), "the value never reaches the group");
+	assert.ok(out.includes("****"), "the value is masked in place");
+	assert.notEqual(out, CREDENTIAL_WITHHELD_NOTICE, "masked delivery, not withhold");
+});
+
+test("frame variants: 读取自 / 在…里 / 读取密码 all mask the value", () => {
+	for (const text of [
+		"密码读取自 app_credential.txt：Zx7#qLm2!vRt",
+		"密码在 `app_credential.txt` 里：Zx7#qLm2!vRt",
+		"登录时读取密码 Zx7#qLm2!vRt 后自动填表",
+	]) {
+		const out = gateOutboundText(text, "restricted");
+		assert.ok(!out.includes("Zx7#qLm2!vRt"), `masked: ${text}`);
+	}
+});
+
+test("frame: a filename is a locator, not a secret — the row delivers unchanged", () => {
+	// Honest expectation: 「密码 | 存于 app_credential.txt（不在聊天展示）」 carries NO
+	// concrete value. Masking the filename would be a false positive; the gate
+	// must deliver it as-is (this is the shape the field reply used for the table).
+	const text = "| 项 | 值 |\n|---|---|\n| 密码 | 存于 `app_credential.txt`（不在聊天展示） |";
+	assert.equal(gateOutboundText(text, "restricted"), text, "no secret, no mask, no withhold");
+	// The same row WITH a concrete bracketed value must mask it.
+	const leaking = "| 密码 | 存于 `app_credential.txt`（`Zx7#qLm2!vRt`） |";
+	const out = gateOutboundText(leaking, "restricted");
+	assert.ok(!out.includes("Zx7#qLm2!vRt"), "a bracketed value in a table row is masked");
+});
+
+test("frame: a value carrying an embedded label word never ships a partial tail", () => {
+	// The value capture stops at a label word boundary, so a password like
+	// Abc!secret99 could leave a tail. Whatever the mask does, the residue check
+	// must degrade to withhold rather than deliver the remainder.
+	const out = gateOutboundText("密码：Abc!secret99", "restricted");
+	assert.ok(!out.includes("secret99"), "no partial secret tail reaches the group");
+});
+
+test("frame false positives: prose about passwords still passes untouched", () => {
+	for (const text of [
+		"密码最近变更过吗？知识库里有这个账号的密码，我先查一下。",
+		"密码存在 pass.txt 里是惯例，不建议改动。",
+		"密码从环境变量读取，无需修改脚本。",
+		"账号在 user.txt 里，密码配置在 config.yaml 中。",
+	]) {
+		const out = gateOutboundText(text, "restricted");
+		assert.equal(out, text, `prose untouched: ${text}`);
+	}
+});
+test("file-reference reply is masked in actual group card and fallback request bodies", async () => {
+	const reply = "密码从 `password.txt` 读取（`test-key`）。";
+	for (const failCard of [false, true]) {
+		const { sent, restore } = stubFetch({ failCard });
+		const adapter = new DingtalkAdapter(undefined, dir, () => true);
+		try {
+			await adapter.start({ async handle() { return reply; } }, {
+				channel: "dingtalk", appId: "test-app", appSecret: "test-key",
+			});
+			await dispatchInbound(adapter, { conversationType: "2" });
+			// Ignore authentication calls; inspect only actual message payloads.
+			const bodies = sent.filter(r => !r.url.includes("accessToken")).map(r => r.body).join("\n");
+			assert.ok(bodies.includes("****"), "a masked message was delivered");
+			assert.ok(!bodies.includes("test-key"), "no credential in outgoing message payloads");
+		} finally {
+			restore();
+			await adapter.stop();
+		}
+	}
+});
