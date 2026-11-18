@@ -23,6 +23,7 @@ import { isAuthorizationPhrase } from "../engine/authorization.js";
 import { startStallWatchdog } from "./watchdog.js";
 import { splitForPush } from "./chunks.js";
 import { gateOutboundText } from "./credential-egress.js";
+import { isBackgroundDeliveryKind, isGroupConversation, stripInternalDeliveryNarration } from "./internal-narration.js";
 import { isForegroundEscape, triageMessage } from "./triage.js";
 import { chatHeartbeatOccurrenceId, DeliveryLedger } from "./delivery-ledger.js";
 import type { AdapterCapabilities, AdapterHealth, InboundMessage } from "./types.js";
@@ -543,6 +544,20 @@ export class IMAdapterManager {
 			return { ok: false, error: resolved.error };
 		}
 		conversationId = resolved.target;
+		// Internal delivery-policy narration ("已记 run.log，不通知群") must not ride a
+		// background report into the group it claims not to notify (field
+		// 2026-11-18). Applied HERE, the single outbound choke point, so every
+		// runner is covered by one gate; scoped to group + background kind so a
+		// foreground answer about notification keeps its meaning. Logged when it
+		// fires: a silent rewrite is indistinguishable from a model that never
+		// wrote the clause.
+		if (isGroupConversation(conversationId) && isBackgroundDeliveryKind(opts.kind)) {
+			const cleaned = stripInternalDeliveryNarration(text);
+			if (cleaned.removed > 0) {
+				console.log(`[im] internal delivery narration stripped: ${cleaned.removed} clause(s) → ${conversationId} (kind=${opts.kind})`);
+				text = cleaned.text;
+			}
+		}
 		const occurrenceId = opts.occurrenceId?.trim();
 		// `deps` may be absent on a manager built without a constructor (tests):
 		// treat that exactly like "no ledger configured".
