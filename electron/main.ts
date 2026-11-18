@@ -1237,7 +1237,8 @@ ${tailForProgress(decision.text)}`;
 			conversationId: convId,
 			intervalMin: config.all().general.taskProgressMin,
 			summarize: () => engine.progressBriefDetailed(session, convId),
-			push: (cid, text) => im.pushToConversation(cid, text),
+			// kind is not just audit metadata: the group narration gate keys on it.
+			push: (cid, text) => im.pushToConversation(cid, text, { kind: "work-progress" }),
 			log: (level, msg) => console.log(`[work:progress] ${level} ${msg}`),
 		}),
 		// WorkService owns a distinct window delivery identity; the ledger records
@@ -1790,7 +1791,7 @@ ${tailForProgress(decision.text)}`;
 	// the IM adapters. Wiring lives here because `im` is created above.
 	engine.workBridge = {
 		fireItem: fireWorkItem,
-		push: (cid, text) => im.pushToConversation(cid, text),
+		push: (cid, text) => im.pushToConversation(cid, text, { kind: "work-notice" }),
 	};
 
 	// Router/Worker INFRASTRUCTURE (user ruling 2026-11-07): the dispatch path
@@ -1845,7 +1846,7 @@ ${tailForProgress(decision.text)}`;
 		// as the progress brief); fails safe to "continuation".
 		classifyFollowUp: (session, runningInstruction, message, cid) =>
 			engine.classifyWorkerFollowUp(session, runningInstruction, message, cid),
-		push: (cid, text) => im.pushToConversation(cid, text),
+		push: (cid, text) => im.pushToConversation(cid, text, { kind: "worker-result" }),
 		// Agent.abort() takes no options (preserveBackground is engine.abortSession
 		// territory). A worker's background scripts belong to the turn being
 		// cancelled, so the plain abort is the correct semantics here.
@@ -1867,7 +1868,7 @@ ${tailForProgress(decision.text)}`;
 			// chat's model override instead of the worker session's (PR #141's
 			// 409-on-thinking-token root cause class).
 			summarize: () => engine.progressBriefDetailed(session, task.conversationId),
-			push: async (cid, text) => { await im.pushToConversation(cid, text); },
+			push: async (cid, text) => { await im.pushToConversation(cid, text, { kind: "worker-progress" }); },
 			isRunning: () => true,
 			log: (level, msg) => console.log(`[worker:progress] ${level} ${msg}`),
 		}),
