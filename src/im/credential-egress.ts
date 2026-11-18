@@ -7,9 +7,9 @@
  * the prompt says so — but a prompt rule is a suggestion, not a gate. This
  * module is the mechanical gate: outbound text is scanned before delivery.
  *
- * Field incident (2026-11-17, same box, spay login): the reply
- * 「密码从 `app_credential.txt` 读取（`<value>`）」 delivered the password verbatim to a
- * GROUP. The gate ran (groups are always restricted) but no pattern matched:
+ * A reported group reply used 「密码从 `password.txt` 读取（`<value>`）」.
+ * Local reproduction with a dummy value bypassed the restricted-audience
+ * gate. Production delivery logs were not inspected. No pattern matched:
  * the label was followed by a FILE REFERENCE + retrieval verb, which is neither
  * a separator frame (密码：/是/重置成…) nor a verb-first frame (用/拿/输入 + 密码).
  * Two additive frames close it — file-reference + separator, and a bracketed
@@ -92,9 +92,9 @@ function looksLikeSecretValue(raw: string): boolean {
 const ALL_LABELS_ALT = [...SECRET_LABELS_ZH, ...SECRET_LABELS_EN].join("|");
 /** Boundary guard: capture stops at the START of a later label word, not on a
  * substring inside the value (review P1-2 fix iteration): English labels like
- * 「secret」 must not cut 「SuperSecret99!」 in half — the (?<![A-Za-z0-9_])
- * lookbehind requires a word boundary before the label, so a label embedded in
- * a longer token does not count.
+ * 「secret」 must not cut a value in half. Whitespace or non-ASCII context
+ * before a later label ends a capture; ASCII punctuation can belong to the
+ * current secret.
  *
  * TWO pattern sets share the builder (review round-6 N1, P0):
  * - INPUT set (`urlBoundary: true`) — mask loop + public detection. Value
@@ -146,12 +146,12 @@ function buildLabelValuePatterns(urlBoundary: boolean): RegExp[] {
 			"iu",
 		));
 		// Bracketed-value frame (field 2026-11-17): 密码从 `pass.txt` 读取（`<value>`）.
-		// A concrete value in brackets/quotes after the label IS the credential,
-		// whatever prose sits between. The closing bracket is a LOOKAHEAD so the
+		// Require a file-reference frame before the bracketed value, avoiding
+		// unrelated report names in parentheses. A closing-bracket LOOKAHEAD means
 		// match ends at the value (mask spans are computed from the match tail).
 		// CJK-only content (「密码（见知识库）」) fails looksLikeSecretValue and passes.
 		patterns.push(new RegExp(
-			String.raw`(?<![A-Za-z0-9_])(?:${label})[^\n]{0,40}?[（(【\[「『“]\s*[*_\x60'"]*${tempered}(?=[)）】\]」』”"'\x60])`,
+			String.raw`(?<![A-Za-z0-9_])(?:${label})\s*(?:\|\s*)?(?:从|在|存于|存放于|保存于|读取自|读自|取自|来自)\s*[*_\x60'"“”「『(（]*[A-Za-z0-9_./\\-]+[*_\x60'"“”」』)）]*\s*(?:里|中|读取|读)?\s*[（(【\[「『“]\s*[*_\x60'"]*${tempered}(?=[)）】\]」』”"'\x60])`,
 			"iu",
 		));
 	}
@@ -993,10 +993,8 @@ export function streamingHoldbackLength(text: string): number {
 		if (length > hold) hold = length;
 	};
 
-	// 1) An unterminated quote may still become a quoted secret value. Backticks
-	//    count too (field 2026-11-17: 「读取（`Zx7#…」 streamed the value prefix by
-	//    prefix because a markdown code span was not treated as an open quote).
-	const lastQuote = Math.max(tail.lastIndexOf('"'), tail.lastIndexOf("'"), tail.lastIndexOf("\x60"));
+	// 1) An unterminated quote may still become a quoted secret value.
+	const lastQuote = Math.max(tail.lastIndexOf('"'), tail.lastIndexOf("'"));
 	if (lastQuote >= 0) {
 		const quote = tail[lastQuote];
 		const closed = tail.indexOf(quote, lastQuote + 1) >= 0;

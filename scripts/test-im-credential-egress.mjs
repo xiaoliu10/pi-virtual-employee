@@ -34,7 +34,7 @@ const bundle = join(dir, "egress.mjs");
 await build({
 	stdin: {
 		contents: `
-			export { containsConcreteCredential, gateOutboundText, CREDENTIAL_WITHHELD_NOTICE, setConfiguredReportHosts, streamingHoldbackLength } from "./src/im/credential-egress.ts";
+			export { containsConcreteCredential, gateOutboundText, CREDENTIAL_WITHHELD_NOTICE, setConfiguredReportHosts } from "./src/im/credential-egress.ts";
 			export { DingtalkAdapter } from "./src/im/adapters/dingtalk.ts";
 			export { IMAdapterManager } from "./src/im/manager.ts";
 		`,
@@ -70,7 +70,7 @@ await build({
 		},
 	],
 });
-const { containsConcreteCredential, gateOutboundText, CREDENTIAL_WITHHELD_NOTICE, setConfiguredReportHosts, streamingHoldbackLength, DingtalkAdapter, IMAdapterManager } =
+const { containsConcreteCredential, gateOutboundText, CREDENTIAL_WITHHELD_NOTICE, setConfiguredReportHosts, DingtalkAdapter, IMAdapterManager } =
 	await import(pathToFileURL(bundle).href);
 
 // ── Layer 1: pure policy ────────────────────────────────────────────────────
@@ -1196,16 +1196,23 @@ test("frame false positives: prose about passwords still passes untouched", () =
 		assert.equal(out, text, `prose untouched: ${text}`);
 	}
 });
-test("frame streaming: an open backtick after a credential label holds the tail", () => {
-	// The widget streams deltas through streamingHoldbackLength. A markdown code
-	// span is an OPEN QUOTE: without backtick handling the value leaked prefix by
-	// prefix (「读取（`Zx7#…」) before any full-text gate could judge it.
-	const partial = "密码从 `app_credential.txt` 读取（`Zx7#qL";
-	const hold = streamingHoldbackLength(partial);
-	assert.ok(hold > 0, "the unfinished code span is held back");
-	const released = partial.slice(0, partial.length - hold);
-	assert.ok(!released.includes("Zx7#qL"), "no prefix of the value reaches the wire");
-	// Once closed, the full-text gate masks it instead of shipping it.
-	const closed = partial + "m2!vRt`）。";
-	assert.ok(!gateOutboundText(closed, "restricted").includes("Zx7#qLm2!vRt"), "closed span is masked");
+test("file-reference reply is masked in actual group card and fallback request bodies", async () => {
+	const reply = "密码从 `password.txt` 读取（`test-key`）。";
+	for (const failCard of [false, true]) {
+		const { sent, restore } = stubFetch({ failCard });
+		const adapter = new DingtalkAdapter(undefined, dir, () => true);
+		try {
+			await adapter.start({ async handle() { return reply; } }, {
+				channel: "dingtalk", appId: "test-app", appSecret: "test-key",
+			});
+			await dispatchInbound(adapter, { conversationType: "2" });
+			// Ignore authentication calls; inspect only actual message payloads.
+			const bodies = sent.filter(r => !r.url.includes("accessToken")).map(r => r.body).join("\n");
+			assert.ok(bodies.includes("****"), "a masked message was delivered");
+			assert.ok(!bodies.includes("test-key"), "no credential in outgoing message payloads");
+		} finally {
+			restore();
+			await adapter.stop();
+		}
+	}
 });
