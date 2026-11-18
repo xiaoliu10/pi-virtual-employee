@@ -7,6 +7,15 @@
  * the prompt says so — but a prompt rule is a suggestion, not a gate. This
  * module is the mechanical gate: outbound text is scanned before delivery.
  *
+ * A reported group reply used 「密码从 `password.txt` 读取（`<value>`）」.
+ * Local reproduction with a dummy value bypassed the restricted-audience
+ * gate. Production delivery logs were not inspected. No pattern matched:
+ * the label was followed by a FILE REFERENCE + retrieval verb, which is neither
+ * a separator frame (密码：/是/重置成…) nor a verb-first frame (用/拿/输入 + 密码).
+ * Two additive frames close it — file-reference + separator, and a bracketed
+ * value after the label — plus retrieval verbs in the verb-first list. Both
+ * still require looksLikeSecretValue, so 「密码从环境变量读取」 stays prose.
+ *
  * EVOLUTION (user ruling 2026-11-11, field: the spay-login completion reply was
  * withheld whole): whole-message withholding destroyed useful replies over one
  * embedded credential. The gate now REDACTS in place — labels stay readable
@@ -83,9 +92,9 @@ function looksLikeSecretValue(raw: string): boolean {
 const ALL_LABELS_ALT = [...SECRET_LABELS_ZH, ...SECRET_LABELS_EN].join("|");
 /** Boundary guard: capture stops at the START of a later label word, not on a
  * substring inside the value (review P1-2 fix iteration): English labels like
- * 「secret」 must not cut 「SuperSecret99!」 in half — the (?<![A-Za-z0-9_])
- * lookbehind requires a word boundary before the label, so a label embedded in
- * a longer token does not count.
+ * 「secret」 must not cut a value in half. Whitespace or non-ASCII context
+ * before a later label ends a capture; ASCII punctuation can belong to the
+ * current secret.
  *
  * TWO pattern sets share the builder (review round-6 N1, P0):
  * - INPUT set (`urlBoundary: true`) — mask loop + public detection. Value
@@ -99,9 +108,16 @@ const ALL_LABELS_ALT = [...SECRET_LABELS_ZH, ...SECRET_LABELS_EN].join("|");
  *   because narrowly recognized redacted Gitee raw artifacts and verified
  *   report skeletons/grant params are cleared only from the probe. */
 function buildLabelValuePatterns(urlBoundary: boolean): RegExp[] {
+	// A label only ends the value when it starts a NEW token: preceded by
+	// whitespace or a CJK char. The old (?<![A-Za-z0-9_]) guard also fired after
+	// an ASCII symbol INSIDE a password (「Abc!secret99」), truncating the capture
+	// below the 6-char minimum so the WHOLE password shipped unmasked (found
+	// 2026-11-17 while reproducing the file-reference leak). A label glued after
+	// ASCII punctuation is now part of the value and is masked with it — the safe
+	// direction, since over-masking a run cannot leave a secret tail behind.
 	const boundary = urlBoundary
-		? String.raw`(?<![A-Za-z0-9_])(?:${ALL_LABELS_ALT})|https?://`
-		: String.raw`(?<![A-Za-z0-9_])(?:${ALL_LABELS_ALT})`;
+		? String.raw`(?<=[\s\u0080-\uffff])(?:${ALL_LABELS_ALT})|https?://`
+		: String.raw`(?<=[\s\u0080-\uffff])(?:${ALL_LABELS_ALT})`;
 	const tempered = String.raw`((?:(?!${boundary})\S){6,200})`;
 	const patterns: RegExp[] = [];
 	for (const label of [...SECRET_LABELS_ZH, ...SECRET_LABELS_EN]) {
@@ -113,10 +129,29 @@ function buildLabelValuePatterns(urlBoundary: boolean): RegExp[] {
 			String.raw`(?<![A-Za-z0-9_])(?:${label})[^\n]{0,12}?(?:[:：=]|是|为|还是|改成|改为|变成|重置成|重设为|修改成)\s*[*_\x60'"“”「『(（]*${tempered}`,
 			"iu",
 		));
-		// Verb-first form: 正在用密码 xxx 登录 / 拿 token xxx 调接口 / 输入口令 xxx.
+		// Verb-first form: 正在用密码 xxx 登录 / 拿 token xxx 调接口 / 输入口令 xxx /
+		// 读取密码 xxx (field 2026-11-17: retrieval verbs were missing).
 		// No colon or 是 here — the verb + label is the separator.
 		patterns.push(new RegExp(
-			String.raw`(?<![A-Za-z0-9_])(?:用|拿|以|输入|填入|填|试试|尝试|带上|附上)\s*(?:${label})\s*[:：=]?\s*[*_\x60'"“”「『(（]*${tempered}`,
+			String.raw`(?<![A-Za-z0-9_])(?:用|拿|以|输入|填入|填|试试|尝试|带上|附上|读取|读|取|加载)\s*(?:${label})\s*[:：=]?\s*[*_\x60'"“”「『(（]*${tempered}`,
+			"iu",
+		));
+		// File-reference frame (field 2026-11-17): 密码读取自 pass.txt：<value> /
+		// 密码在 `pass.txt` 里：<value>. The label points at a FILE, then a
+		// separator introduces the value; the generic separator frame's 12-char
+		// gap cannot span a filename, so this frame names the shape explicitly.
+		// The filename itself is a locator, not a secret, and stays readable.
+		patterns.push(new RegExp(
+			String.raw`(?<![A-Za-z0-9_])(?:${label})\s*(?:从|在|存于|存放于|保存于|读取自|读自|取自|来自)\s*[*_\x60'"“”「『(（]*[A-Za-z0-9_./\\-]+[*_\x60'"“”」』)）]*\s*(?:里|中|读取|读)?\s*(?:[:：=]|是|为)\s*[*_\x60'"“”「『(（]*${tempered}`,
+			"iu",
+		));
+		// Bracketed-value frame (field 2026-11-17): 密码从 `pass.txt` 读取（`<value>`）.
+		// Require a file-reference frame before the bracketed value, avoiding
+		// unrelated report names in parentheses. A closing-bracket LOOKAHEAD means
+		// match ends at the value (mask spans are computed from the match tail).
+		// CJK-only content (「密码（见知识库）」) fails looksLikeSecretValue and passes.
+		patterns.push(new RegExp(
+			String.raw`(?<![A-Za-z0-9_])(?:${label})\s*(?:\|\s*)?(?:从|在|存于|存放于|保存于|读取自|读自|取自|来自)\s*[*_\x60'"“”「『(（]*[A-Za-z0-9_./\\-]+[*_\x60'"“”」』)）]*\s*(?:里|中|读取|读)?\s*[（(【\[「『“]\s*[*_\x60'"]*${tempered}(?=[)）】\]」』”"'\x60])`,
 			"iu",
 		));
 	}
