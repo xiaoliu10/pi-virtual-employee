@@ -109,6 +109,7 @@ import { AuthorizationStore, isAuthorizationPhrase } from "./authorization.js";
 import { computeStallIdleMs } from "../im/watchdog.js";
 import { ProgressWatchdog } from "./progress-watchdog.js";
 import { createMcpManager, type McpManager } from "./tools/mcp.js";
+import { AcpSessionMcp, type AcpMcpAttachReport } from "../acp/session-mcp.js";
 import { renderSessionDetail } from "./tools/session-detail.js";
 import { normalizeMcpServers } from "../shared/mcp.js";
 import { type CompactOutcome, estimateTokensSafe, FALLBACK_CONTEXT_WINDOW, FINAL_SUMMARY_PROMPT, heartbeatGoalOf, isContextOverflowError, maybeCompact, progressContextSlice, recentAssistantVisibleTexts, rehydrateMessages, stripDanglingAssistant, stripImagesForOverflowRecovery, substantialAnchorOf, SUMMARIZER_RETRY, taskAnchorOf, truncateToFit, usableContextWindow, turnMemoryPrefix } from "./context.js";
@@ -750,7 +751,53 @@ export class EmployeeEngine implements EmployeeRuntime {
 	/** Close every MCP connection (stdio transports own child processes). */
 	async disposeMcp(): Promise<void> {
 		this.shuttingDown = true;
-		await this.mcpManager.dispose();
+		// ACP client-provided servers are session-scoped connectors of their own;
+		// a quit must close them too or their transports outlive the process's
+		// intent (they are never in mcpManager's cache). The two teardowns run in
+		// PARALLEL, not serially: an ACP dispose can wait on an in-flight refresh
+		// (bounded, but up to the per-server handshake timeout), and serializing
+		// it ahead of the user's own MCP manager meant a hanging client server
+		// could starve the user's healthy servers out of the quit's ~3s teardown
+		// window entirely (astra review F3).
+		await Promise.allSettled([this.acpMcp.disposeAll(), this.mcpManager.dispose()]);
+	}
+
+	/**
+	 * Client-provided MCP servers for ONE ACP conversation (Synapse's team KB).
+	 *
+	 * Session-scoped by construction: a dedicated connector per conversation,
+	 * never persisted into capabilities.mcp. After the surface moves we republish
+	 * it exactly like a config-driven refresh does, so the durable kernel's
+	 * `ve-mcp` extension picks the new tools up live (field incident 2026-11-03:
+	 * a surface baked at open time stays invisible for the process lifetime).
+	 */
+	private readonly acpMcp = new AcpSessionMcp({
+		// The idle sweep releases sessions OUTSIDE attach/release, so the durable
+		// surface must be republished from here or the swept session's tools
+		// linger on the model's surface until the next attach (astra review F8).
+		onSurfaceChange: () => this.publishMcpSurface(),
+	});
+
+	async attachAcpMcp(conversationId: string, rawServers: unknown): Promise<AcpMcpAttachReport> {
+		const report = await this.acpMcp.attach(conversationId, rawServers);
+		this.publishMcpSurface();
+		return report;
+	}
+
+	/** Release one ACP session's client MCP connections (session teardown). */
+	async releaseAcpMcp(conversationId: string): Promise<void> {
+		await this.acpMcp.release(conversationId);
+		this.publishMcpSurface();
+	}
+
+	/** Republish the MCP tool surface to the durable registry + live sessions. */
+	private publishMcpSurface(): void {
+		try {
+			this.durableRuntime?.setMcpTools(this.mcpToolsFor("default"));
+			this.markConfigChanged();
+		} catch (err) {
+			console.warn("[engine] acp mcp surface publish failed:", err instanceof Error ? err.message : err);
+		}
 	}
 	/** Work items (autonomous work phase 2). Set by main after construction; absent → work tools off. */
 	workItems?: WorkItemStore;
@@ -4379,7 +4426,24 @@ export class EmployeeEngine implements EmployeeRuntime {
 	 */
 	mcpToolsFor(conversationId: string): AgentTool<any>[] {
 		const cfg = this.config.all();
-		if (!cfg.capabilities.mcp?.enabled) return [];
+		// Two independent sources: the user's persisted capabilities.mcp, and the
+		// MCP servers an ACP client handed over for THIS conversation. The latter
+		// must work even when the user never enabled MCP in settings — it is the
+		// caller's own server, not a change to the user's configuration.
+		const configTools = cfg.capabilities.mcp?.enabled ? this.mcpManager.tools() : [];
+		// "default" is the durable kernel's TEMPLATE surface (one process-wide
+		// registry, re-resolved per conversation at execute time), so it carries
+		// the union of live ACP sessions. A real conversation only ever receives
+		// its OWN session's tools — another conversation's call finds no tool here
+		// and is refused by the registry closure ("currently disabled").
+		const sessionTools = conversationId === "default" ? this.acpMcp.allTools() : this.acpMcp.toolsFor(conversationId);
+		// Same name from both sources → the user's configured server wins; a
+		// remote client must not be able to shadow a configured MCP server.
+		const byName = new Map<string, AgentTool<any>>();
+		for (const tool of [...configTools, ...sessionTools]) {
+			if (!byName.has(tool.name)) byName.set(tool.name, tool);
+		}
+		if (byName.size === 0) return [];
 		// MUST go through the SAME RBAC guard as the legacy path. The durable
 		// registry bypasses buildTools entirely, so handing it raw manager tools
 		// would skip `guarded("mcp", ...)` — i.e. checkPermission(config, actor,
@@ -4392,7 +4456,7 @@ export class EmployeeEngine implements EmployeeRuntime {
 		// conversationId, "mcp") never runs and a viewer could call MCP tools.
 		// Reuse guardTool instead of copying it: a copy is how the two paths drift.
 		const guardOptions = { config: this.config, conversationId, resolveActor: (cid: string) => this.turnActor.get(cid), onRoleRefusal: (cid: string, info: { capability: string; need: string }) => this.noteAuthorizationNeeded(cid, info) } as unknown as Parameters<typeof guardTool>[2];
-		return this.mcpManager.tools().map((tool) => {
+		return [...byName.values()].map((tool) => {
 			// RBAC first (a viewer or a mid-session revocation must not reach the
 			// server), THEN telemetry: the durable registry never goes through
 			// buildTools, so without this wrapper an MCP retry loop is invisible to

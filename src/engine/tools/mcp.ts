@@ -23,6 +23,7 @@ import type { Schema } from "@earendil-works/pi-schema";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { ConfigStore } from "../../db/config-store.js";
 import { type McpServerConfig, normalizeMcpServers } from "../../shared/mcp.js";
 import { refuse } from "./admin.js";
@@ -108,6 +109,11 @@ export class McpManager {
 	private cache = new Map<string, ServerConn>();
 	private lastSignature = "";
 	private refreshInFlight: Promise<{ changed: boolean; report: McpRefreshReport[] }> | undefined;
+	/** Set by cancelConnects(): runRefresh stops before connecting any further
+	 * server. The astra review (2026-11-16, F2): after the attach budget expired,
+	 * the refresh kept CONNECTING the remaining servers — wasted work and a
+	 * longer orphan window for transports nobody is waiting on anymore. */
+	private connectCancelled = false;
 	private disposed = false;
 	/** Connections dropped from the cache that may still be draining in-flight
 	 * calls. dispose() must close these too, or a quit can finish while an old
@@ -138,25 +144,54 @@ export class McpManager {
 	 * run; returns whether the tool surface changed (so the engine only rebuilds
 	 * sessions when something actually moved). */
 	refresh(config: ConfigStore): Promise<{ changed: boolean; report: McpRefreshReport[] }> {
-		if (this.refreshInFlight) return this.refreshInFlight;
-		this.disposed = false;
-		this.refreshInFlight = this.runRefresh(config).finally(() => {
-			this.refreshInFlight = undefined;
-		});
-		return this.refreshInFlight;
-	}
-
-	private async runRefresh(config: ConfigStore): Promise<{ changed: boolean; report: McpRefreshReport[] }> {
 		const mcpConfig = config.all().capabilities?.mcp;
 		// Config stores `${ENV}` references verbatim; resolve them HERE, at connect
 		// time, so rotating an env var needs no re-save (review: persisted plaintext).
 		const { servers, errors } = normalizeMcpServers(mcpConfig?.servers, process.env);
 		const enabled = mcpConfig?.enabled === true ? servers.filter((s) => s.enabled !== false) : [];
+		return this.startRefresh(enabled, errors);
+	}
+
+	/**
+	 * Connect an EXPLICIT server list instead of reading capabilities.mcp.
+	 *
+	 * Used by the ACP transport for client-provided, SESSION-scoped servers
+	 * (src/acp/session-mcp.ts): those never touch the user's persisted config,
+	 * but they must inherit the exact same connect/timeout/retire/dispose
+	 * machinery — a second copy of that logic is how orphaned stdio children
+	 * and half-closed transports come back.
+	 */
+	refreshServers(servers: McpServerConfig[]): Promise<{ changed: boolean; report: McpRefreshReport[] }> {
+		return this.startRefresh(servers.filter((s) => s.enabled !== false), []);
+	}
+
+	/** Stop an in-flight refresh from opening any further connections. The one
+	 * already in flight cannot be aborted (the SDK connect has no signal); it is
+	 * bounded by the per-server handshake timeout below instead. */
+	cancelConnects(): void {
+		this.connectCancelled = true;
+	}
+
+	private startRefresh(servers: McpServerConfig[], errors: string[]): Promise<{ changed: boolean; report: McpRefreshReport[] }> {
+		if (this.refreshInFlight) return this.refreshInFlight;
+		this.disposed = false;
+		this.connectCancelled = false;
+		this.refreshInFlight = this.runRefresh(servers, errors).finally(() => {
+			this.refreshInFlight = undefined;
+		});
+		return this.refreshInFlight;
+	}
+
+	private async runRefresh(enabled: McpServerConfig[], errors: string[]): Promise<{ changed: boolean; report: McpRefreshReport[] }> {
 		const report: McpRefreshReport[] = errors.map((error) => ({ name: "(配置)", ok: false, tools: 0, error }));
 		const nextCache = new Map<string, ServerConn>();
 		const pendingClose: Promise<unknown>[] = [];
 
 		for (const server of enabled) {
+			if (this.connectCancelled || this.disposed) {
+				report.push({ name: server.name, ok: false, tools: 0, error: "接入已取消，未尝试连接" });
+				continue;
+			}
 			const cacheKey = JSON.stringify(server);
 			const cached = this.cache.get(server.name);
 			try {
@@ -276,6 +311,7 @@ export class McpManager {
 	private async connect(server: McpServerConfig): Promise<Client> {
 		if (this.deps.connect) return this.deps.connect(server);
 		const client = new Client(CLIENT_INFO);
+		const handshakeMs = (server.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000;
 		if (server.command) {
 			const mergedEnv: Record<string, string> = {};
 			for (const [k, v] of Object.entries(process.env)) if (typeof v === "string") mergedEnv[k] = v;
@@ -286,14 +322,32 @@ export class McpManager {
 				env: mergedEnv,
 				cwd: server.cwd,
 			});
-			await client.connect(transport, { timeout: (server.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000 });
+			await this.handshake(client, transport, handshakeMs, server.name);
 			return client;
 		}
 		const transport = new StreamableHTTPClientTransport(new URL(server.url!), {
 			requestInit: { headers: server.headers ?? {} },
 		});
-		await client.connect(transport, { timeout: (server.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000 });
+		await this.handshake(client, transport, handshakeMs, server.name);
 		return client;
+	}
+
+	/** Full-lifecycle connect bound. The SDK's per-request timeout only covers
+	 * the initialize REQUEST — a server that answers it but hangs the
+	 * `notifications/initialized` round-trip leaves the connect promise pending
+	 * FOREVER, and a budget that merely stops waiting would orphan the transport
+	 * (astra review F2, 2026-11-16). So the whole handshake is bounded here and
+	 * whatever was built is closed before the timeout propagates. */
+	private async handshake(client: Client, transport: Transport, handshakeMs: number, serverName: string): Promise<void> {
+		try {
+			await this.withTimeout(client.connect(transport, { timeout: handshakeMs }), handshakeMs + Math.min(5_000, handshakeMs), `${serverName}: MCP 握手超时`);
+		} catch (err) {
+			await Promise.allSettled([
+				client.close().catch(() => {}),
+				transport.close().catch(() => {}),
+			]);
+			throw err;
+		}
 	}
 
 	private async withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
