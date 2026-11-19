@@ -388,6 +388,9 @@ test("P1: mcpToolsFor actually APPLIES the guard (not just guardTool in isolatio
 		parameters: { type: "object", properties: {} },
 		execute: async () => { executed += 1; return { content: [{ type: "text", text: "ok" }] }; },
 	}] };
+	// Object.create skips the constructor, so the ACP session registry (a field
+	// initializer) does not exist either; this conversation is not an ACP one.
+	engine.acpMcp = { allTools: () => [], toolsFor: () => [] };
 
 	const tools = engine.mcpToolsFor("dt:group:x");
 	assert.equal(tools.length, 1, "the tool surface is still advertised (the guard refuses at call time)");

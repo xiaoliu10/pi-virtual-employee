@@ -23,6 +23,7 @@ import { agent } from "@agentclientprotocol/sdk";
 import { AcpServer } from "@agentclientprotocol/sdk/experimental/server";
 import { createNodeHttpHandler } from "@agentclientprotocol/sdk/experimental/node";
 
+import type { AcpMcpAttachReport } from "./session-mcp.js";
 import type { EmployeeEngine } from "../engine/engine.js";
 import type { TurnProcessEvent } from "../engine/engine.js";
 import type { InboundActor } from "../im/types.js";
@@ -80,7 +81,15 @@ export async function startAcpTransport(
 	agentApp.onRequest("initialize", async () => ({
 		protocolVersion: 1,
 		agentInfo: { name: `ve-${cfg.profileId}`, version: cfg.appVersion },
-		agentCapabilities: { promptCapabilities: { embeddedContext: false } },
+		// Negotiate honestly: ACP clients that honor the schema (e.g. Zed) only
+		// send mcpServers when the agent declares mcpCapabilities — the default
+		// is http:false/sse:false, so without this line the feature silently
+		// never engaged for spec-compliant clients (astra review F7). sse stays
+		// false: the connector is Streamable HTTP only (F6).
+		agentCapabilities: {
+			promptCapabilities: { embeddedContext: false },
+			mcpCapabilities: { http: true, sse: false },
+		},
 	}));
 
 	agentApp.onRequest("session/new", async (ctx) => {
@@ -90,7 +99,17 @@ export async function startAcpTransport(
 		// Persist origin explicitly: an unknown prefix would fall back to "console"
 		// (implicit local admin) — the single most important trust-boundary line.
 		engine.ensureAcpConversation(conversationId);
-		return { sessionId, modes: null, _meta: { conversationId } };
+		// Client-provided MCP servers (ACP v1 McpServer[]): Synapse exposes its team
+		// knowledge base this way so the employee retrieves on demand instead of
+		// receiving knowledge pasted into the prompt. Session-scoped, never
+		// persisted; a server that cannot be reached degrades to "no such tools"
+		// and is reported back in _meta.mcp rather than failing session creation.
+		const { mcpServers } = ctx.params as { mcpServers?: unknown };
+		let mcp: AcpMcpAttachReport | undefined;
+		if (Array.isArray(mcpServers) && mcpServers.length > 0) {
+			mcp = await engine.attachAcpMcp(conversationId, mcpServers);
+		}
+		return { sessionId, modes: null, _meta: { conversationId, ...(mcp ? { mcp } : {}) } };
 	});
 
 	agentApp.onRequest("session/prompt", async (ctx) => {
@@ -201,6 +220,17 @@ export async function startAcpTransport(
 			return;
 		}
 		acpHandler(req, res);
+	});
+
+	server.once("close", () => {
+		// Stub engines in unit tests don't implement the ACP MCP lifecycle; guard
+		// the call so transport teardown never throws asynchronously.
+		if (typeof engine.releaseAcpMcp !== "function") {
+			conversations.clear();
+			return;
+		}
+		for (const conversationId of conversations.values()) void engine.releaseAcpMcp(conversationId);
+		conversations.clear();
 	});
 
 	await new Promise<void>((resolve, reject) => {

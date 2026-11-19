@@ -117,3 +117,98 @@ export function stripMcpToolPrefix(serverName: string, bridgedName: string): str
 	const prefix = `mcp__${serverName}__`;
 	return bridgedName.startsWith(prefix) ? bridgedName.slice(prefix.length) : bridgedName;
 }
+
+/** Upper bound on a client-supplied per-call timeout: an ACP client must not be
+ * able to pin a turn for hours by asking for timeoutSec: 999999. */
+export const ACP_MCP_MAX_TIMEOUT_SEC = 120;
+
+/**
+ * Normalize the `mcpServers` array an ACP client sends in `session/new`
+ * (ACP v1 McpServer shape) into the connector's own config shape.
+ *
+ * Deliberately STRICTER than the persisted-config path:
+ *  - **no `${ENV}` interpolation** (env: null). These strings come from a remote
+ *    client; interpolating them would let a caller read this process's env
+ *    (tokens included) by sending `Bearer ${SOME_SECRET}` as a header.
+ *  - **http/sse only**. stdio would spawn a child process on the employee's box
+ *    on a remote caller's instruction — refused and reported, never launched.
+ *  - http(s) absolute URL required; per-call timeout clamped.
+ * Nothing here is persisted: the result lives only in the ACP session's own
+ * connector (see src/acp/session-mcp.ts).
+ */
+export function normalizeAcpMcpServers(raw: unknown): { servers: McpServerConfig[]; errors: string[] } {
+	const servers: McpServerConfig[] = [];
+	const errors: string[] = [];
+	if (raw == null) return { servers, errors };
+	if (!Array.isArray(raw)) {
+		errors.push("mcpServers 必须是数组（ACP v1 McpServer[]）");
+		return { servers, errors };
+	}
+	const seen = new Set<string>();
+	for (const entry of raw) {
+		if (entry == null || typeof entry !== "object" || Array.isArray(entry)) {
+			errors.push("mcpServers 条目必须是对象");
+			continue;
+		}
+		const record = entry as Record<string, unknown>;
+		const name = typeof record.name === "string" ? record.name.trim() : "";
+		if (!MCP_NAME_RE.test(name)) {
+			errors.push(`name 非法（仅字母/数字/_/-）："${name || "(空)"}"`);
+			continue;
+		}
+		if (seen.has(name)) {
+			errors.push(`${name}: 重名条目被跳过`);
+			continue;
+		}
+		// ACP marks stdio by type OR by the presence of command; both are refused.
+		const type = typeof record.type === "string" ? record.type : (typeof record.command === "string" ? "stdio" : "http");
+		if (type === "stdio" || typeof record.command === "string") {
+			errors.push(`${name}: ACP 会话不接受 stdio MCP server（仅 Streamable HTTP），已拒绝`);
+			continue;
+		}
+		// SSE is REFUSED, not half-supported: the connector is Streamable HTTP only
+		// (astra review F6, 2026-11-16 — accepting "sse" while speaking Streamable
+		// HTTP would mis-degrade a legacy SSE server into a guaranteed failure). Say
+		// no in the report instead; real SSE support is a connector change, not a
+		// type-string change.
+		if (type === "sse") {
+			errors.push(`${name}: 暂不支持 SSE 传输（仅 Streamable HTTP），已拒绝`);
+			continue;
+		}
+		if (type !== "http") {
+			errors.push(`${name}: 不支持的 MCP 传输类型 "${type}"（仅 Streamable HTTP）`);
+			continue;
+		}
+		const url = typeof record.url === "string" ? record.url.trim() : "";
+		if (!/^https?:\/\//i.test(url)) {
+			errors.push(`${name}: url 必须是 http(s) 绝对地址`);
+			continue;
+		}
+		// ACP headers are [{ name, value }]; a plain record is accepted too so a
+		// client that already speaks the config shape works unchanged.
+		const headers: Record<string, string> = {};
+		if (Array.isArray(record.headers)) {
+			for (const header of record.headers) {
+				if (!header || typeof header !== "object") continue;
+				const h = header as Record<string, unknown>;
+				if (typeof h.name === "string" && h.name.trim() && typeof h.value === "string") headers[h.name.trim()] = h.value;
+			}
+		} else if (record.headers && typeof record.headers === "object" && !Array.isArray(record.headers)) {
+			for (const [key, value] of Object.entries(record.headers as Record<string, unknown>)) {
+				if (typeof value === "string") headers[key] = value;
+			}
+		}
+		const timeoutSec = typeof record.timeoutSec === "number" && Number.isFinite(record.timeoutSec) && record.timeoutSec > 0
+			? Math.min(Math.floor(record.timeoutSec), ACP_MCP_MAX_TIMEOUT_SEC)
+			: undefined;
+		// env: null — verbatim strings, never interpolated from our environment.
+		const parsed = normalizeMcpServer({ name, url, headers, ...(timeoutSec ? { timeoutSec } : {}) }, null);
+		if (!parsed.ok) {
+			errors.push(parsed.reason);
+			continue;
+		}
+		seen.add(name);
+		servers.push(parsed.value);
+	}
+	return { servers, errors };
+}
