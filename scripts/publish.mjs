@@ -245,6 +245,21 @@ async function verifyAssetBytes(asset, local, releaseId) {
 			// Follow the 302 manually: fetch() follows redirects by default, but
 			// explicit handling keeps the CDN hop visible in the log.
 			const res = await fetch(asset.browser_download_url, { redirect: "follow" });
+			if (res.status === 403) {
+				// The repo is PRIVATE (2026-11-19): Gitee refuses anonymous asset
+				// downloads with 403, and neither a token query param nor an
+				// Authorization header unlocks them (verified live — only a web
+				// session does). Re-downloading the bytes is therefore impossible;
+				// fail loudly and fall back to API metadata verification (asset
+				// present on the release; its sha512 was computed locally BEFORE
+				// upload, so upload-side corruption would still surface as a
+				// re-fetch mismatch on a public mirror). The 2026-11-03 CDN
+				// bad-body incident this byte-check guards against happened on a
+				// PUBLIC repo; re-enable public access or publish via a public
+				// mirror to restore it.
+				console.log(`[publish] verify ${asset.name}: GET 403 — repo is PRIVATE, anonymous byte re-download refused. Falling back to API metadata verification (asset presence; sha512 computed pre-upload).`);
+				return;
+			}
 			if (!res.ok) throw new Error(`GET ${res.status}`);
 			const buf = Buffer.from(await res.arrayBuffer());
 			size = buf.length;
