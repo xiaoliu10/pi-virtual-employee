@@ -30,6 +30,16 @@ export function stripNotice(content: string, noticeRe: RegExp): string | null {
 	return paragraphs.join("\n\n").trim() || null;
 }
 
+/** Compaction checkpoint as returned by {@link HistoryStore.listContextMessages}:
+ * already mapped to the camelCase shape rehydrateMessages consumes. */
+export interface ContextCheckpoint {
+	summary: string;
+	tokensBefore: number;
+	/** Context-view boundary: rows with created_at >= this survive. */
+	beforeTs: number;
+	updatedAt: number;
+}
+
 export interface ConversationRow {
 	id: string;
 	title: string | null;
@@ -78,6 +88,10 @@ export const SYNTHETIC_FALLBACK_FRAGMENTS_RE = /执行已暂停|模型没有返�
 
 export class HistoryStore {
 	constructor(private readonly db: DB) {
+		db.exec(`CREATE TABLE IF NOT EXISTS context_checkpoints (
+			conversation_id TEXT PRIMARY KEY, summary TEXT NOT NULL, tokens_before INTEGER NOT NULL,
+			before_ts INTEGER NOT NULL, boundary_rowid INTEGER NOT NULL, updated_at INTEGER NOT NULL
+		)`);
 		// Runtime state, not user configuration. Safe for existing profiles too.
 		db.exec(`CREATE TABLE IF NOT EXISTS work_mining_cursors (
 			conversation_id TEXT PRIMARY KEY,
@@ -154,6 +168,7 @@ export class HistoryStore {
 	}
 
 	deleteConversation(id: string): void {
+		this.db.prepare("DELETE FROM context_checkpoints WHERE conversation_id = ?").run(id);
 		this.db.prepare("DELETE FROM messages WHERE conversation_id = ?").run(id);
 		this.db.prepare("DELETE FROM conversations WHERE id = ?").run(id);
 		this.db.prepare("DELETE FROM work_mining_cursors WHERE conversation_id = ?").run(id);
@@ -189,6 +204,8 @@ export class HistoryStore {
 		const run = this.db.prepare("DELETE FROM messages WHERE created_at < ?");
 		const turns = this.db.prepare("DELETE FROM turn_events WHERE started_at < ?");
 		const tools = this.db.prepare("DELETE FROM tool_events WHERE started_at < ?");
+		// Derived summaries must expire with the history they describe.
+		this.db.prepare("DELETE FROM context_checkpoints WHERE updated_at < ? OR conversation_id IN (SELECT conversation_id FROM messages WHERE created_at < ?)").run(cutoffMs, cutoffMs);
 		const n = run.run(cutoffMs).changes;
 		turns.run(cutoffMs);
 		tools.run(cutoffMs);
@@ -207,6 +224,30 @@ export class HistoryStore {
 		return this.db
 			.prepare("SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC")
 			.all(conversationId) as MessageRow[];
+	}
+
+	/** Keep the first retained user row as the checkpoint boundary. Resolve its
+	 * identity in SQLite so equal timestamps and repeated text are unambiguous. */
+	recordCompaction(id: string, summary: string, tokensBefore: number, firstKeptId: string): void {
+		this.db.prepare(
+			`INSERT INTO context_checkpoints (conversation_id, summary, tokens_before, before_ts, boundary_rowid, updated_at)
+			 SELECT conversation_id, ?, ?, created_at, rowid, ? FROM messages
+			 WHERE conversation_id = ? AND id = ? AND role = 'user'
+			 ON CONFLICT(conversation_id) DO UPDATE SET summary = excluded.summary,
+			 tokens_before = excluded.tokens_before, before_ts = excluded.before_ts,
+			 boundary_rowid = excluded.boundary_rowid, updated_at = excluded.updated_at
+			 WHERE excluded.boundary_rowid >= context_checkpoints.boundary_rowid`
+		).run(summary, tokensBefore, Date.now(), id, firstKeptId);
+	}
+
+	listContextMessages(id: string): { rows: MessageRow[]; checkpoint?: ContextCheckpoint } {
+		const checkpoint = this.db.prepare(
+			"SELECT summary, tokens_before AS tokensBefore, before_ts AS beforeTs, updated_at AS updatedAt, boundary_rowid AS boundary FROM context_checkpoints WHERE conversation_id = ?"
+		).get(id) as (ContextCheckpoint & { boundary: number }) | undefined;
+		const rows = this.db.prepare(
+			"SELECT * FROM messages WHERE conversation_id = ? AND rowid >= ? ORDER BY rowid DESC LIMIT 40"
+		).all(id, checkpoint?.boundary ?? 0) as MessageRow[];
+		return { checkpoint, rows: rows.reverse() };
 	}
 
 	/** Bounded tail read for reports (session_detail / widget session query):

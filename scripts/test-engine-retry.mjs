@@ -940,6 +940,25 @@ test("F1b: fit failure with nothing left to truncate returns false, not a fake r
 	assert.equal(recovered, false, "no fake recovery when the transcript cannot be made to fit");
 });
 
+test("mid-turn recovery fits one oversized tool response and preserves its call and task", async (t) => {
+	const { engine, config } = makeEngine(t);
+	supplierConfig(config);
+	const agent = engine.getOrCreateSession("tool-response-fit");
+	agent.state.model = { ...agent.state.model, contextWindow: 64000, maxTokens: 0 };
+	const user = { role: "user", content: "保留任务" };
+	const call = { role: "assistant", content: [{ type: "toolCall", id: "call-one", name: "read", arguments: {} }] };
+	agent.state.messages = [user, call, { role: "toolResult", toolCallId: "call-one", content: [{ type: "text", text: "BEGIN" + "字".repeat(70000) + "END" }] }];
+	engine.compactWithLife = async () => ({ compacted: false, skipReason: "nothing_to_cut" });
+	const loop = agent.createLoopConfig();
+	const turn = { toolResults: [agent.state.messages[2]], context: { messages: agent.state.messages.slice() } };
+	assert.ok(estimateTokensSafe(turn.context.messages) >= 47616);
+	assert.equal(await loop.finishTurn(turn), undefined);
+	assert.ok(estimateTokensSafe(turn.context.messages) < 47616);
+	assert.deepEqual(turn.context.messages.slice(0, 2), [user, call]);
+	assert.equal(turn.context.messages[2].toolCallId, "call-one");
+	assert.match(turn.context.messages[2].content[0].text, /^BEGIN[\s\S]*省略[\s\S]*END$/);
+});
+
 // F2 (field 2026-11-10): the same give-up must read as a CONTEXT-LENGTH problem,
 // not a model-service outage. There is no thrown error to classify, so the engine
 // records a synthetic overflow cause; the user gets /new guidance instead of the
