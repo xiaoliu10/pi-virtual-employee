@@ -940,6 +940,44 @@ test("F1b: fit failure with nothing left to truncate returns false, not a fake r
 	assert.equal(recovered, false, "no fake recovery when the transcript cannot be made to fit");
 });
 
+test("a large system prompt leaves a smaller history budget for completed tool exchanges", async (t) => {
+	const { engine, config } = makeEngine(t);
+	supplierConfig(config);
+	const agent = engine.getOrCreateSession("system-budget");
+	agent.state.model = { ...agent.state.model, contextWindow: 131072, maxTokens: 32768 };
+	const system = { role: "system", content: "甲".repeat(71000) };
+	const task = { role: "user", content: "keep this task" };
+	const history = [system, task];
+	for (let i = 0; i < 24; i++) {
+		history.push({ role: "assistant", content: [{ type: "text", text: "乙".repeat(600) }, { type: "toolCall", id: String(i), name: "read", arguments: {} }] });
+		history.push({ role: "toolResult", toolCallId: String(i), content: [{ type: "text", text: "ok" }] });
+	}
+	agent.state.messages = history.slice();
+	const loop = agent.createLoopConfig();
+	const next = { toolResults: history.slice(-1), context: { messages: history.slice() } };
+	assert.ok(estimateTokensSafe(history) >= 81920);
+	assert.equal(await loop.finishTurn(next), undefined);
+	const kept = next.context.messages;
+	assert.ok(estimateTokensSafe(kept) < 81920);
+	assert.equal(kept[0], system);
+	assert.ok(kept.includes(task));
+	assert.deepEqual(kept.slice(-2), history.slice(-2));
+	assert.ok(kept.length < history.length);
+});
+
+test("summary telemetry distinguishes budget stops, step caps and empty model output", (t) => {
+	const { engine } = makeEngine(t);
+	const rows = [];
+	engine.setTelemetryStore({ recordTurn: row => rows.push(row) });
+	for (const [capHit, contextBudgetHit] of [[false, true], [true, false], [false, false]]) {
+		engine.recordTurnTelemetry({ conversationId: "synthetic", turnId: "test-turn", startedAt: Date.now(),
+			reply: "summary", askedForSummary: true, capHit, contextBudgetHit, retries: 0, deterministic: false, correction: false });
+	}
+	assert.deepEqual(rows.map(r => [r.status, r.emptyReply, r.replyLen]), [
+		["context_budget", false, 7], ["step_cap", false, 7], ["empty_reply", false, 7],
+	]);
+});
+
 test("mid-turn recovery fits one oversized tool response and preserves its call and task", async (t) => {
 	const { engine, config } = makeEngine(t);
 	supplierConfig(config);
