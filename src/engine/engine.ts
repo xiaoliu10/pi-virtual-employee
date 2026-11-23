@@ -112,7 +112,7 @@ import { createMcpManager, type McpManager } from "./tools/mcp.js";
 import { AcpSessionMcp, type AcpMcpAttachReport } from "../acp/session-mcp.js";
 import { renderSessionDetail } from "./tools/session-detail.js";
 import { normalizeMcpServers } from "../shared/mcp.js";
-import { type CompactOutcome, estimateTokensSafe, FALLBACK_CONTEXT_WINDOW, FINAL_SUMMARY_PROMPT, heartbeatGoalOf, isContextOverflowError, maybeCompact, progressContextSlice, recentAssistantVisibleTexts, rehydrateMessages, stripDanglingAssistant, stripImagesForOverflowRecovery, substantialAnchorOf, SUMMARIZER_RETRY, taskAnchorOf, truncateToFit, usableContextWindow, turnMemoryPrefix } from "./context.js";
+import { type CompactOutcome, estimateTokensSafe, fitToolResultText, FALLBACK_CONTEXT_WINDOW, FINAL_SUMMARY_PROMPT, heartbeatGoalOf, isContextOverflowError, maybeCompact, progressContextSlice, recentAssistantVisibleTexts, rehydrateMessages, stripDanglingAssistant, stripImagesForOverflowRecovery, substantialAnchorOf, SUMMARIZER_RETRY, taskAnchorOf, truncateToFit, usableContextWindow, turnMemoryPrefix } from "./context.js";
 // P1 WorkSession wiring (router-worker-core.md §6.4/§11): the CCL ledger owns a
 // work:<id> session's cross-turn context.
 import { buildBundle, recordsToMessages, type ContextBundle } from "../context/bundle.js";
@@ -413,6 +413,7 @@ interface ActiveAuthLogin {
 export class EmployeeEngine implements EmployeeRuntime {
 	readonly profileId = "customer-service";
 	private readonly sessions = new Map<string, Agent>();
+	private readonly userRows = new WeakMap<AgentMessage, string>();
 	/** pi-session shell per conversation (only when opts.kernel === "pi-session").
 	 * Keyed alongside `sessions`; `hostByAgent` mirrors it for send()'s
 	 * agent-parameterized facade (the facade hands back Agents, not hosts). */
@@ -977,6 +978,11 @@ export class EmployeeEngine implements EmployeeRuntime {
 				return this.makeStreamFn(id)(model, normalizeContext({ messages }), {
 					...options, reasoning, sessionId: id, apiKey: this.apiKeyFor(supplier),
 				});
+			},
+			prepareHistory: async agent => {
+				const id = agent.sessionId ?? "default";
+				agent.state.messages = this.rehydrateContextView(id);
+				await this.compactWithLife(agent);
 			},
 			withActor: async (id, ctx, text, run) => {
 				if (ctx.actor) this.turnActor.set(id, { ...ctx.actor, text });
@@ -1652,7 +1658,11 @@ export class EmployeeEngine implements EmployeeRuntime {
 				// Rebuild the transcript from persisted history so the conversation
 				// keeps its context across app restarts (bounded tail, turn-aligned).
 				// Work sessions build from the ledger bundle instead (above).
-				messages: workBundle ? workBundle.messages : rehydrateMessages(this.history.listMessages(conversationId)),
+				// P0 2026-11-20: rebuild from the COMPACTION VIEW, not the raw table —
+				// the checkpoint's summary leads and rows before the cut stay out, so
+				// a restart can no longer re-inflate the transcript past the provider
+				// wall (handoff-worker-context-20261109.md §三A/§三B).
+				messages: workBundle ? workBundle.messages : this.rehydrateContextView(conversationId),
 			},
 			// Harness converter: renders compaction-summary (and other custom)
 			// messages to the model — the Agent default would drop them.
@@ -2086,8 +2096,11 @@ export class EmployeeEngine implements EmployeeRuntime {
 	 */
 	async compactSession(conversationId: string): Promise<string> {
 		const agent = this.getOrCreateSession(conversationId);
-		if (agent.state.isStreaming) {
+		if (agent.state.isStreaming || this.durableRuntime?.isBusyConversation(conversationId)) {
 			return "⏳ 当前有回合正在进行，等它结束后再试 /compact。";
+		}
+		if (this.opts.kernel === "durable" && !isWorkConversation(conversationId)) {
+			agent.state.messages = this.rehydrateContextView(conversationId);
 		}
 		const before = estimateContextTokens(agent.state.messages).tokens;
 		const { compacted, skipReason } = await this.compactWithLife(agent, true);
@@ -3025,8 +3038,9 @@ export class EmployeeEngine implements EmployeeRuntime {
 		// Persist the user turn. Images ride along for THIS turn only (they go to the
 		// live model, not the text transcript), so mark them in the stored line.
 		const imageNote = ctx?.images?.length ? `\n[附带 ${ctx.images.length} 张图片]` : "";
+		let inboundRowId: string | undefined;
 		if (!ctx?.ephemeral) {
-			this.history.appendMessage(conversationId, "user", message + imageNote);
+			inboundRowId = this.history.appendMessage(conversationId, "user", message + imageNote).id;
 			ctx?.onPersist?.(conversationId); // user turn now persisted → refresh this conversation live
 		}
 
@@ -3117,6 +3131,10 @@ export class EmployeeEngine implements EmployeeRuntime {
 		const assistantDrafts: { text: string; toolNames: string[] }[] = [];
 		let reply = "";
 		const unsubscribe = agent.subscribe((event: AgentEvent) => {
+			if (inboundRowId && event.type === "message_end" && event.message.role === "user") {
+				this.userRows.set(event.message, inboundRowId);
+				inboundRowId = undefined;
+			}
 			// Any SDK event (stream deltas, message ends, tool calls) is life.
 			this.touchActivity(conversationId);
 			if (event.type === "message_end" && (event.message as { role?: string }).role === "assistant") {
@@ -4242,10 +4260,36 @@ export class EmployeeEngine implements EmployeeRuntime {
 		const conversationId = this.conversationIdOf(agent);
 		const signal = conversationId ? this.beginSideLlmCall(conversationId) : undefined;
 		try {
-			return await maybeCompact(agent, force, signal, this.rawStreamFn);
+			const outcome = await maybeCompact(agent, force, signal, this.rawStreamFn);
+			// P0 2026-11-20: a compaction that only shrinks the in-memory projection
+			// is lost on the next rebuild — the box's 6-failure loop ("377 turns"
+			// six times, 209k→298k tokens) was exactly this: compact "succeeded",
+			// the request rebuilt from the full table, 400, compact again. Persist
+			// the checkpoint so the shrink is durable.
+			if (outcome.compacted) {
+				try { this.persistContextCheckpoint(conversationId, agent); }
+				catch (err) { console.warn("[engine] context checkpoint write failed:", err instanceof Error ? err.message : err); }
+			}
+			return outcome;
 		} finally {
 			if (conversationId) this.endSideLlmCall(conversationId);
 		}
+	}
+
+	private persistContextCheckpoint(id: string | undefined, agent: Agent): void {
+		if (!id || isWorkConversation(id)) return;
+		const messages = agent.state.messages;
+		const i = messages.findIndex(m => m.role === "compactionSummary");
+		const summary = messages[i];
+		const anchor = messages[i + 1];
+		if (summary?.role !== "compactionSummary" || anchor?.role !== "user") return;
+		const rowId = this.userRows.get(anchor);
+		if (rowId) this.history.recordCompaction(id, summary.summary, summary.tokensBefore, rowId);
+	}
+
+	private rehydrateContextView(id: string): AgentMessage[] {
+		const view = this.history.listContextMessages(id);
+		return rehydrateMessages(view.rows, view.checkpoint, this.userRows);
 	}
 
 	/** Reverse lookup: the conversation a live session agent belongs to. */
@@ -4315,24 +4359,13 @@ export class EmployeeEngine implements EmployeeRuntime {
 		// rate still underestimates what the provider charges (review a1a019c4 P1-1).
 		const stripped = stripImagesForOverflowRecovery(agent, 2, budget);
 		if (stripped > 0 && estimateTokensSafe(agent.state.messages) < budget) return true;
-		// Aim at half the USABLE window, not half of window − reserve: the goal
-		// must land BELOW the budget gate's line (usable − reserve), otherwise a
-		// successful drop still fails the re-check and the turn gets chopped anyway
-		// (field 2026-09-23: 94208 target vs a 57344 budget).
-		const target = Math.max(4_000, Math.floor(usableContextWindow(window, agent.state.model.maxTokens) / 2));
-		const dropped = truncateToFit(agent, target);
-		if (dropped === null) {
-			console.warn("[engine] context overflow: nothing left to drop (transcript already minimal)");
-			return false;
-		}
-		// Re-check the fit after truncation too (review P3-1): on a tiny window the
-		// truncate goal (≥4000) can itself sit at/above the budget line, and an
-		// over-large maxTokens reservation can push it past the provider's real input
-		// ceiling. Claiming recovery here would let the next request 400 anyway — fail
-		// honestly so the caller ends the turn with the overflow template instead.
-		const afterTruncate = estimateTokensSafe(agent.state.messages);
-		if (afterTruncate >= budget) {
-			console.warn(`[engine] truncation could not get under budget (~${afterTruncate} >= ${budget}); ending honestly`);
+		// Keep the tool call and its matching result together. A single DOM dump
+		// can exceed the entire input budget even when there is no old turn to cut.
+		if (fitToolResultText(agent, budget)) return true;
+		const dropped = truncateToFit(agent, Math.max(1, Math.floor(budget / 2)));
+		const after = estimateTokensSafe(agent.state.messages);
+		if (dropped === null || after >= budget) {
+			console.warn(`[engine] context recovery exhausted (estimate ${after}, budget ${budget})`);
 			return false;
 		}
 		return true;

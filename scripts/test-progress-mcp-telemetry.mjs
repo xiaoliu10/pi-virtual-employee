@@ -34,7 +34,7 @@ const config = {
 function mkEngine(mcpTool) {
 	const engine = new EmployeeEngine(
 		config,
-		{ getConversation: () => undefined, ensureConversation: () => {}, listMessages: () => [], listMembers: () => [] },
+		{ getConversation: () => undefined, ensureConversation: () => {}, listMessages: () => [], listContextMessages: () => ({ rows: [] }), listMembers: () => [] },
 		{}, {}, {}, {}, {}, {}, {},
 		{ builtinSkillsDir: "/tmp", userSkillsDir: "/tmp" },
 		{ kernel: "durable" },

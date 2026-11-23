@@ -37,7 +37,7 @@ const config = {
 };
 const mkEngine = (stream) => new EmployeeEngine(
 	config,
-	{ getConversation: () => undefined, ensureConversation: () => {}, listMessages: () => [], listMembers: () => [] },
+	{ getConversation: () => undefined, ensureConversation: () => {}, listMessages: () => [], listContextMessages: () => ({ rows: [] }), listMembers: () => [] },
 	// knowledge, browser, scheduler, documents, filesystem, reportService,
 	// downloadService — exactly 7 service stubs between history and paths.
 	{}, {}, {}, {}, {}, {}, {},

@@ -28,7 +28,7 @@ import {
 } from "./pi-compaction.js";
 // pi-agent-custom-messages.d.ts (ambient) re-registers the compactionSummary /
 // branchSummary roles on AgentMessage via declaration merging.
-import type { MessageRow } from "../db/history-store.js";
+import type { ContextCheckpoint, MessageRow } from "../db/history-store.js";
 import { isCompactionTemplateReport } from "./progress.js";
 import {
 	countImageParts,
@@ -80,12 +80,19 @@ const ZERO_USAGE: Usage = {
  * order) and merges consecutive same-role messages (they appear when a reply
  * errored out and no assistant row was stored).
  */
-export function rehydrateMessages(rows: MessageRow[]): AgentMessage[] {
-	if (rows.length === 0) return [];
+export function rehydrateMessages(rows: MessageRow[], checkpoint?: ContextCheckpoint, userRows?: WeakMap<AgentMessage, string>): AgentMessage[] {
+	if (rows.length === 0 && !checkpoint) return [];
+	const out: AgentMessage[] = [];
+	// P0 2026-11-20 (handoff doc §三B): the summary must survive the rebuild or
+	// every restart re-inflates the transcript back to full size. The checkpoint
+	// leads the transcript exactly like an in-session compactionSummary, so
+	// convertToLlm renders it and the model keeps the task memory.
+	if (checkpoint) {
+		out.push(createCompactionSummaryMessage(checkpoint.summary, checkpoint.tokensBefore, new Date(checkpoint.beforeTs).toISOString()));
+	}
 	const tail = rows.slice(-REHYDRATE_MAX_MESSAGES);
 	let start = 0;
 	while (start < tail.length && tail[start].role !== "user") start++;
-	const out: AgentMessage[] = [];
 	for (const row of tail.slice(start)) {
 		if (row.role === "user") {
 			const prev = out[out.length - 1];
@@ -93,7 +100,9 @@ export function rehydrateMessages(rows: MessageRow[]): AgentMessage[] {
 				prev.content = `${contentText(prev.content)}\n\n${row.content}`;
 				continue;
 			}
-			out.push({ role: "user", content: row.content, timestamp: row.created_at });
+			const message: AgentMessage = { role: "user", content: row.content, timestamp: row.created_at };
+			userRows?.set(message, row.id);
+			out.push(message);
 			continue;
 		}
 		const prev = out[out.length - 1];
@@ -184,6 +193,31 @@ export function stripImagesForOverflowRecovery(agent: Agent, keepLastMessages = 
 		console.warn(`[engine] overflow recovery: stripped ${stripped} image part(s) (estimated ~${before} → ~${estimateTokensSafe(agent.state.messages)} tokens${typeof budget === "number" ? `, budget ${budget}` : ""})`);
 	}
 	return stripped;
+}
+
+/** Last resort for indivisible tool exchanges. Apply the candidate only when
+ * it fits, and retain both ends of long outputs (status often lives at EOF). */
+export function fitToolResultText(agent: Agent, budget: number): boolean {
+	if (budget <= 0) return false;
+	const original = agent.state.messages;
+	for (const chars of [2048, 256]) {
+		let changed = false;
+		const candidate = original.map(message => {
+			if (message.role !== "toolResult") return stripStaleUsage(message);
+			const content = message.content.map(part => {
+				if (part.type !== "text" || part.text.length <= chars * 2 + 64) return part;
+				changed = true;
+				return { ...part, text: part.text.slice(0, chars) + "\n[工具输出中段因上下文预算省略]\n" + part.text.slice(-chars) };
+			});
+			return { ...message, content };
+		});
+		if (changed && estimateTokensSafe(candidate) < budget) {
+			agent.state.messages = candidate;
+			console.warn("[engine] recovered context by shortening tool output", { budget, chars });
+			return true;
+		}
+	}
+	return false;
 }
 
 function stripImagesOutsideTail(agent: Agent, keepLastMessages: number): number {

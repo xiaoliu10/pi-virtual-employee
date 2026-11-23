@@ -5,6 +5,7 @@ import { defineDoc, ProviderDoc, type Conversation, type ConversationId, type Cu
 import type { Agent, AgentTool, StreamFn } from "@earendil-works/pi-agent-core";
 import type { SendCtx, SendResult, TurnProcessEvent } from "../engine.js";
 import { stripNotice, SYNTHETIC_FALLBACK_FRAGMENTS_RE, type HistoryStore } from "../../db/history-store.js";
+import { convertToLlm } from "../pi-compaction.js";
 import { isDanglingNarration, isProcessNarration, NARRATION_GUARD_NOTICE } from "../task-planner.js";
 import { openDurableHost, type DurableHost } from "./harness-host.js";
 import { toDurableTool } from "./ve-tools.js";
@@ -89,6 +90,7 @@ interface RuntimeOptions {
 	userDataDir: string;
 	history: HistoryStore;
 	session(id: string): Agent;
+	prepareHistory?(agent: Agent): Promise<void>;
 	tools(id: string): AgentTool<any>[];
 	/** MCP external tools for the CURRENT config, read at open and on every refresh.
 	 *  Optional: a caller with no MCP support (tests, standalone hosts) omits it and
@@ -406,13 +408,24 @@ export class DurableRuntime {
 	}
 
 	private async executeTurn(agent: Agent, text: string, ctx?: SendCtx): Promise<SendResult> {
+		await this.opts.prepareHistory?.(agent);
 		const id = agent.sessionId ?? "default";
 		const conv = await this.host.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "ve-runtime", modelId: "current" }, instructions: agent.state.systemPrompt }, init: async (tx, cid) => {
 			const route = await tx.doc(Route, cid);
 			Object.assign(route, { conversationId: id, requestId: `ve:${cid}`, staffId: ctx?.actor?.senderId ?? "", verifiedRole: ctx?.actor?.channel === "widget" ? ctx.actor.verifiedRole ?? "" : "", name: ctx?.actor?.senderName ?? "", channel: ctx?.actor?.channel ?? "", chatType: ctx?.actor?.chatType ?? "", text, memoryConversationId: (ctx?.actor as { memoryConversationId?: string } | undefined)?.memoryConversationId ?? "", memoryChannel: (ctx?.actor as { memoryChannel?: string } | undefined)?.memoryChannel ?? "" });
 			// Import only on a NEW execution; resumed executions use their complete
 			// stored tool transcript and never rehydrate lossy UI messages.
-			for (const rawRow of this.opts.history.listMessages(id)) {
+			// P0 2026-11-20 (handoff doc §三A): import the COMPACTION VIEW — the
+			// checkpoint's summary leads and rows before the cut stay out. Importing
+			// the full table re-inflated every rebuild back over the provider wall
+			// (the "377 turns" 209k→298k loop) even though in-session compaction
+			// had "succeeded".
+			const contextView = this.opts.history.listContextMessages(id);
+			if (contextView.checkpoint) {
+				const { summary, tokensBefore, beforeTs } = contextView.checkpoint;
+				await tx.appendEntry(cid, { kind: "ve.history", model: convertToLlm([{ role: "compactionSummary", summary, tokensBefore, timestamp: beforeTs }]) });
+			}
+			for (const rawRow of contextView.rows) {
 				// Delivery-time notices are not employee speech: importing them would
 				// teach the model to imitate the fallback (observed on the box). The
 				// user's own question stays, so the exchange keeps its context.
