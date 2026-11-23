@@ -778,6 +778,7 @@ export async function maybeCompact(
 	force = false,
 	signal?: AbortSignal,
 	streamFn?: import("./pi-compaction.js").StreamFn,
+	historyTailLimit?: number,
 ): Promise<CompactOutcome> {
 	const settings = DEFAULT_COMPACTION_SETTINGS;
 	// Same rationale as truncateToFit: keep the transcript's ORIGINAL system
@@ -794,7 +795,8 @@ export async function maybeCompact(
 	}
 
 	// Cut point: compaction never splits within a turn — see findCompactionCut.
-	let cut = findCompactionCut(messages, settings.keepRecentTokens);
+	const keepRecentTokens = Math.min(settings.keepRecentTokens, historyTailLimit ?? settings.keepRecentTokens);
+	let cut = findCompactionCut(messages, keepRecentTokens);
 	// Forced passes (explicit /compact, overflow recovery) relax the rule for
 	// single-turn transcripts: the user ORDERED a compaction, so make a genuine
 	// best effort — keep the task statement, summarize the middle (2026-09-18).
@@ -805,7 +807,7 @@ export async function maybeCompact(
 	// room" even though 140k of new tool results were summarizable).
 	let keepIndex = -1;
 	if (force && (cut === 0 || cut === messages.length || (cut <= 1 && messages[0]?.role === "compactionSummary"))) {
-		const forced = findForcedCompactionCut(messages, settings.keepRecentTokens);
+		const forced = findForcedCompactionCut(messages, keepRecentTokens);
 		if (forced) {
 			cut = forced.cut;
 			keepIndex = forced.keepIndex;

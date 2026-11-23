@@ -33,6 +33,8 @@ const STATUS_LABEL: Record<string, string> = {
 	ok: "正常",
 	error: "报错",
 	aborted: "被中断",
+	context_budget: "上下文预算用尽，本轮暂停",
+	step_cap: "工具步数或迭代次数达到上限",
 	empty_reply: "无正文（靠兜底总结收尾）",
 	degenerate_reply: "退化输出（碎片已拦下）",
 	deterministic_failure: "彻底失败（兜底文案）",

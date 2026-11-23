@@ -112,7 +112,7 @@ import { createMcpManager, type McpManager } from "./tools/mcp.js";
 import { AcpSessionMcp, type AcpMcpAttachReport } from "../acp/session-mcp.js";
 import { renderSessionDetail } from "./tools/session-detail.js";
 import { normalizeMcpServers } from "../shared/mcp.js";
-import { type CompactOutcome, estimateTokensSafe, fitToolResultText, FALLBACK_CONTEXT_WINDOW, FINAL_SUMMARY_PROMPT, heartbeatGoalOf, isContextOverflowError, maybeCompact, progressContextSlice, recentAssistantVisibleTexts, rehydrateMessages, stripDanglingAssistant, stripImagesForOverflowRecovery, substantialAnchorOf, SUMMARIZER_RETRY, taskAnchorOf, truncateToFit, usableContextWindow, turnMemoryPrefix } from "./context.js";
+import { type CompactOutcome, estimateMessageTokens, estimateTokensSafe, fitToolResultText, FALLBACK_CONTEXT_WINDOW, FINAL_SUMMARY_PROMPT, heartbeatGoalOf, isContextOverflowError, maybeCompact, progressContextSlice, recentAssistantVisibleTexts, rehydrateMessages, stripDanglingAssistant, stripImagesForOverflowRecovery, substantialAnchorOf, SUMMARIZER_RETRY, taskAnchorOf, truncateToFit, usableContextWindow, turnMemoryPrefix } from "./context.js";
 // P1 WorkSession wiring (router-worker-core.md §6.4/§11): the CCL ledger owns a
 // work:<id> session's cross-turn context.
 import { buildBundle, recordsToMessages, type ContextBundle } from "../context/bundle.js";
@@ -3494,6 +3494,7 @@ export class EmployeeEngine implements EmployeeRuntime {
 			agentError: errorMessage,
 			retries,
 			capHit,
+			contextBudgetHit,
 			askedForSummary,
 			deterministic,
 			degenerate,
@@ -3621,6 +3622,7 @@ export class EmployeeEngine implements EmployeeRuntime {
 		agentError?: string;
 		retries: number;
 		capHit: boolean;
+		contextBudgetHit: boolean;
 		askedForSummary: boolean;
 		deterministic: boolean;
 		degenerate?: boolean;
@@ -3656,6 +3658,8 @@ export class EmployeeEngine implements EmployeeRuntime {
 			else if (input.deterministic) status = "deterministic_failure";
 			else if (input.narrationSuppressed) status = "narration_suppressed";
 			else if (input.narrationNoted) status = "narration_noted";
+			else if (input.contextBudgetHit) status = "context_budget";
+			else if (input.capHit) status = "step_cap";
 			else if (input.askedForSummary || emptyReply) status = "empty_reply";
 			this.telemetry.recordTurn({
 				turnId,
@@ -4256,11 +4260,11 @@ export class EmployeeEngine implements EmployeeRuntime {
 	 * contract as every other LLM call: in-flight IS life, the request's own
 	 * timeout bounds a dead one.
 	 */
-	private async compactWithLife(agent: Agent, force = false): Promise<CompactOutcome> {
+	private async compactWithLife(agent: Agent, force = false, historyTailLimit?: number): Promise<CompactOutcome> {
 		const conversationId = this.conversationIdOf(agent);
 		const signal = conversationId ? this.beginSideLlmCall(conversationId) : undefined;
 		try {
-			const outcome = await maybeCompact(agent, force, signal, this.rawStreamFn);
+			const outcome = await maybeCompact(agent, force, signal, this.rawStreamFn, historyTailLimit);
 			// P0 2026-11-20: a compaction that only shrinks the in-memory projection
 			// is lost on the next rebuild — the box's 6-failure loop ("377 turns"
 			// six times, 209k→298k tokens) was exactly this: compact "succeeded",
@@ -4334,8 +4338,12 @@ export class EmployeeEngine implements EmployeeRuntime {
 		// usable window minus the compaction reserve. A recovery only counts if it
 		// lands UNDER this line.
 		const budget = usableContextWindow(window, agent.state.model.maxTokens) - this.compactionReserve();
+		// The cut walks conversational messages only. Reserve space for the system
+		// prompt and tool declarations before choosing how much history to retain.
+		const systemTokens = agent.state.messages.reduce((sum, m) => sum + (m.role === "system" ? estimateMessageTokens(m) : 0), 0);
+		const historyTailLimit = Math.max(1, Math.floor((budget - systemTokens) / 2));
 		try {
-			const outcome = await this.compactWithLife(agent, true);
+			const outcome = await this.compactWithLife(agent, true, historyTailLimit);
 			if (outcome.compacted) {
 				const after = estimateTokensSafe(agent.state.messages);
 				// Field 2026-11-10: a 200k-token worker transcript "compacted" three
@@ -4362,10 +4370,10 @@ export class EmployeeEngine implements EmployeeRuntime {
 		// Keep the tool call and its matching result together. A single DOM dump
 		// can exceed the entire input budget even when there is no old turn to cut.
 		if (fitToolResultText(agent, budget)) return true;
-		const dropped = truncateToFit(agent, Math.max(1, Math.floor(budget / 2)));
+		const dropped = truncateToFit(agent, historyTailLimit);
 		const after = estimateTokensSafe(agent.state.messages);
 		if (dropped === null || after >= budget) {
-			console.warn(`[engine] context recovery exhausted (estimate ${after}, budget ${budget})`);
+			console.warn(`[engine] context recovery exhausted (estimate ${after}, budget ${budget}, system ~${systemTokens}, history tail target ${historyTailLimit})`);
 			return false;
 		}
 		return true;
