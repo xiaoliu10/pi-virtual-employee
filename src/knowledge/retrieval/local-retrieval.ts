@@ -113,10 +113,10 @@ export class LocalRetrievalProvider implements RetrievalProvider {
 				const hits = Math.max(0, m.hit_count ?? 0);
 				if (hits > 0) score *= 1 + Math.min(0.5, Math.log1p(hits) / 4);
 				const touched = m.last_used_at ?? m.updated_at ?? 0;
-			if (touched > 0) {
-				const ageDays = Math.max(0, Date.now() - touched) / (24 * 60 * 60 * 1000);
-				score *= 1 + 1 / (1 + ageDays); // ≤2 for a just-touched entry, →1 as it ages
-			}
+				if (touched > 0) {
+					const ageDays = Math.max(0, Date.now() - touched) / (24 * 60 * 60 * 1000);
+					score *= 1 + 1 / (1 + ageDays); // ≤2 for a just-touched entry, →1 as it ages
+				}
 			}
 			return {
 				row: s.row,
