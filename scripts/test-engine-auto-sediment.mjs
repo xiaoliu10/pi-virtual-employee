@@ -216,6 +216,22 @@ test("an ephemeral (eval) turn does not sediment", async (t) => {
 	assert.deepEqual(saved, [], "ephemeral turns leave no memory behind");
 });
 
+test("unattended sched:/work: turns never trigger sedimentation", async (t) => {
+	for (const cid of ["sched:task-9@1700", "work:item-3"]) {
+		const { engine, saved } = makeEngine(t, {
+			factsJson: '{"facts":[{"title":"执行过程事实","content":"任务跑出来的一条过程信息。"}]}',
+		});
+		const agent = engine.getOrCreateSession(cid);
+		const result = await engine.send(agent, "请按目标推进工作。", {
+			// sched/work actors carry the creator identity, but the run is unattended.
+			actor: { senderId: "staff-sched", channel: "scheduler", chatType: "single" },
+		});
+		assert.equal(result.error, undefined);
+		await settle();
+		assert.deepEqual(saved, [], `${cid} is unattended execution, not a person teaching in chat`);
+	}
+});
+
 // Regression for the serialization redesign: when a sedimentation job is still
 // running, a second turn finishing in the SAME conversation must be QUEUED (not
 // dropped) and processed with its OWN actor, so two different group senders can

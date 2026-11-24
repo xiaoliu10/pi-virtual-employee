@@ -1783,9 +1783,17 @@ export class EmployeeEngine implements EmployeeRuntime {
 		deterministic: boolean;
 	}): void {
 		const { conversationId, startedAt, actor } = input;
-		// A failed / canned turn carries no trustworthy new fact; and work
-		// conversations already sediment via the [[REMEMBER:]] work-turn path.
-		if (input.hardError || input.deterministic || isWorkConversation(conversationId)) return;
+		// Only real conversations (IM group/1:1, widget, ACP, console) sediment.
+		// A failed / canned turn carries no trustworthy new fact. work: autonomous
+		// items already sediment via the [[REMEMBER:]] work-turn path; sched: timed
+		// tasks are unattended machine executions, not a person teaching in chat,
+		// and high-frequency autonomous runs would otherwise queue side LLM calls.
+		if (
+			input.hardError ||
+			input.deterministic ||
+			isWorkConversation(conversationId) ||
+			conversationId.startsWith("sched:")
+		) return;
 		let cfg: AppConfig["kb"]["autoSediment"];
 		try {
 			cfg = this.config.all().kb.autoSediment;
