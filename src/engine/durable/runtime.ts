@@ -110,6 +110,15 @@ interface RuntimeOptions {
 	 *  loop's history and hand the runaway a fresh budget. */
 	onTurnStart?(conversationId: string): void;
 	onTurnEnd?(conversationId: string): void;
+	/**
+	 * Fired once a turn's reply has been projected into history (so the full
+	 * user+assistant exchange is readable), BEFORE executeTurn returns. Carries
+	 * the turn's own SendCtx (verified actor) and result so the host can run
+	 * post-turn work such as knowledge sedimentation on the durable kernel, which
+	 * never reaches EmployeeEngine.send's legacy tail. Skipped for ephemeral turns
+	 * and suppressed-narration turns by the caller contract below.
+	 */
+	onTurnSettled?(conversationId: string, ctx: SendCtx | undefined, result: SendResult, startedAt: number): void;
 }
 
 /** One durable conversation per submission: queued senders can never overwrite identity. */
@@ -408,6 +417,7 @@ export class DurableRuntime {
 	}
 
 	private async executeTurn(agent: Agent, text: string, ctx?: SendCtx): Promise<SendResult> {
+		const startedAt = Date.now();
 		await this.opts.prepareHistory?.(agent);
 		const id = agent.sessionId ?? "default";
 		const conv = await this.host.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "ve-runtime", modelId: "current" }, instructions: agent.state.systemPrompt }, init: async (tx, cid) => {
@@ -522,6 +532,16 @@ export class DurableRuntime {
 			// progress. projected stays 0 so the next real answer still projects.
 			if (!result.narrationSuppressed) await this.project(conv, result);
 			ctx?.onPersist?.(id);
+			// Post-turn hook (knowledge sedimentation). Mirrors the legacy kernel's
+			// send() tail: skip ephemeral eval turns and suppressed-narration turns;
+			// the host applies its own error/deterministic/work gating inside.
+			if (!ctx?.ephemeral && !result.narrationSuppressed) {
+				try {
+					this.opts.onTurnSettled?.(id, ctx, result, startedAt);
+				} catch (err) {
+					console.warn("[durable] onTurnSettled hook failed:", err instanceof Error ? err.message : err);
+				}
+			}
 			return result;
 		} finally {
 			await stopWatching?.();

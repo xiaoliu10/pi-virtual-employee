@@ -1006,6 +1006,19 @@ export class EmployeeEngine implements EmployeeRuntime {
 			// when work actually starts.
 			onTurnStart: (id) => this.progress.beginTurn(id),
 			onTurnEnd: (id) => this.progress.endTurn(id),
+			// Durable turns return through durableRuntime.send, never reaching the
+			// legacy send() tail — wire the same post-turn sedimentation here so the
+			// default kernel gets the same auto-memory behaviour. The hook reuses the
+			// exact gating (error/deterministic/work, config, capability) and the same
+			// per-conversation serialization chain as the legacy path.
+			onTurnSettled: (id, settledCtx, result, startedAt) =>
+				this.autoSedimentTurn({
+					conversationId: id,
+					startedAt,
+					actor: settledCtx?.actor,
+					hardError: result.error,
+					deterministic: result.deterministic ?? false,
+				}),
 		});
 		return this.durableRuntime;
 	}
