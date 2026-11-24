@@ -76,7 +76,7 @@ export function formatCapHitReply(max: number, capSummary: string | null | undef
 }
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { Api, AuthInteraction, AuthPrompt, AuthEvent, CredentialStore, ImageContent, Model, MutableModels, TextContent, ThinkingLevel } from "@earendil-works/pi-ai";
-import type { ConfigStore, Supplier } from "../db/config-store.js";
+import type { ConfigStore, Supplier, AppConfig } from "../db/config-store.js";
 import { AUTH_CATALOG_PROVIDER_IDS, AUTH_PROVIDER_LABELS, type AuthCatalogEntry, type AuthCatalogProviderId, type AuthCatalogResponse, type AuthLoginState, type AuthPromptView, type AuthQuotaResponse } from "../shared/auth.js";
 import { FileCredentialStore, resolveAuthPath } from "./credential-store.js";
 import { parseZaiQuota, zaiQuotaUrl } from "./auth-quota.js";
@@ -90,7 +90,13 @@ import type { ProposalStore } from "./proposals.js";
 import type { PromptLab } from "../db/prompt-lab.js";
 import type { InboundActor } from "../im/types.js";
 import type { KnowledgeService } from "../knowledge/knowledge-service.js";
-import { deriveMemoryContext } from "../knowledge/memory-scope.js";
+import { deriveMemoryContext, ownerForScope, type MemoryScope } from "../knowledge/memory-scope.js";
+import {
+	admitSedimentedFacts,
+	buildSedimentPrompt,
+	parseSedimentReply,
+	SEDIMENT_SYSTEM,
+} from "../knowledge/auto-sediment.js";
 import type { BrowserService } from "../browser/browser-service.js";
 import type { ComputerService } from "../computer/computer-service.js";
 import type { SchedulerService } from "../scheduler/scheduler-service.js";
@@ -103,7 +109,7 @@ import { containsConcreteCredential } from "../im/credential-egress.js";
 import { LegacySettleGate, legacyGateEligible } from "./legacy-settle-gate.js";
 import type { UpdateOperations } from "./tools/update.js";
 import { hasActiveShellCommands } from "./tools/shell.js";
-import {effectiveAuthorizationRole, ROLE_RANK, checkPermission, isDeclaredAdmin, isLocalConversation} from "../security/permissions.js";
+import {effectiveAuthorizationRole, ROLE_RANK, checkPermission, isDeclaredAdmin, isLocalConversation, resolveRole, type Role} from "../security/permissions.js";
 import { maskId } from "./tools/admin.js";
 import { AuthorizationStore, isAuthorizationPhrase } from "./authorization.js";
 import { computeStallIdleMs } from "../im/watchdog.js";
@@ -1730,6 +1736,120 @@ export class EmployeeEngine implements EmployeeRuntime {
 			return;
 		}
 		await this.compactWorkLedger(conversationId, agent);
+	}
+
+	/** Conversations with an in-flight sedimentation side call — never stack two. */
+	private sedimentInFlight = new Set<string>();
+
+	/**
+	 * Post-turn auto-sedimentation (user ruling 2026-11-24): capture reusable facts
+	 * a person shares in group / 1:1 chats even when the model forgot to call
+	 * remember/save_to_knowledge. Fire-and-forget and fully best-effort:
+	 *  - runs AFTER the reply is delivered and telemetry is recorded, so it can
+	 *    never delay or break the answer;
+	 *  - a tool-free side LLM call under the watchdog life signal;
+	 *  - deterministic admission gate (secrets / short-lived / dedupe) before any
+	 *    write;
+	 *  - reuses the scoped-memory trust boundary: group→conversation (operator+),
+	 *    1:1→person, console→profile; never widens an owner.
+	 */
+	private autoSedimentTurn(input: {
+		conversationId: string;
+		startedAt: number;
+		actor?: InboundActor;
+		hardError?: string;
+		deterministic: boolean;
+	}): void {
+		const { conversationId, startedAt, actor } = input;
+		// A failed / canned turn carries no trustworthy new fact; and work
+		// conversations already sediment via the [[REMEMBER:]] work-turn path.
+		if (input.hardError || input.deterministic || isWorkConversation(conversationId)) return;
+		let cfg: AppConfig["kb"]["autoSediment"];
+		try {
+			cfg = this.config.all().kb.autoSediment;
+		} catch {
+			return;
+		}
+		if (cfg?.enabled === false) return;
+		if (this.sedimentInFlight.has(conversationId)) return;
+		// Capability gate: a host without a full KnowledgeService (headless test
+		// doubles, degraded wiring) cannot persist memory. Bail BEFORE issuing the
+		// side LLM call — otherwise the extraction request would still consume the
+		// model stream once and then fail at the write, polluting main-turn call
+		// counts and budget for an outcome that can never be saved.
+		const kb = this.knowledge as unknown as {
+			saveMemory?: unknown;
+			peekMemoryTitles?: unknown;
+		};
+		if (typeof kb.saveMemory !== "function" || typeof kb.peekMemoryTitles !== "function") return;
+		this.sedimentInFlight.add(conversationId);
+		void (async () => {
+			const signal = this.beginSideLlmCall(conversationId, 120_000);
+			try {
+				// Small lookback so the user row stamped in the same tick as the
+				// previous reply is still included; cap keeps the side call small.
+				const rows = this.history.listMessagesSince(conversationId, startedAt - 1_000, 40);
+				const transcript = rows
+					.filter((r) => r.content && r.content.trim())
+					.map((r) => `${r.role === "user" ? "user" : "assistant"}: ${r.content}`)
+					.join("\n")
+					.slice(-12_000);
+				if (transcript.trim().length < 16) return;
+				const reply = await this.complete(SEDIMENT_SYSTEM, buildSedimentPrompt(transcript), { signal, timeoutMs: 120_000 });
+				const facts = parseSedimentReply(reply);
+				if (facts.length === 0) return;
+
+				const local = isLocalConversation(conversationId);
+				const ctx = deriveMemoryContext(actor, conversationId);
+				const role: Role = local
+					? "admin"
+					: actor?.channel === "widget"
+						? (actor.verifiedRole && ["admin", "operator", "viewer"].includes(actor.verifiedRole) ? actor.verifiedRole : "viewer")
+						: resolveRole(this.config, actor?.senderId);
+				// Resolve the effective scope with the SAME downgrade rules as the
+				// remember tool, so this backstop can never exceed the sender's rights.
+				let scope: MemoryScope = "person";
+				if (local) scope = "profile";
+				else if (actor?.chatType === "group") {
+					const operatorOrAbove = ROLE_RANK[role] >= ROLE_RANK.operator;
+					if (ctx.conversationOwner && operatorOrAbove) scope = "conversation";
+					else scope = "person"; // fail safe to personal, never widen
+				}
+				const owner = ownerForScope(scope, ctx);
+				if (scope !== "profile" && !owner) return; // no verified actor → fail closed
+
+				// Dedupe against titles already visible in this exact write context
+				// (read-only preview; does not inflate hit_count).
+				const existing = new Set(
+					this.knowledge
+						.peekMemoryTitles({ personOwner: ctx.personOwner, conversationOwner: ctx.conversationOwner }, 200)
+						.map((m) => m.title),
+				);
+				const { admitted, rejected } = admitSedimentedFacts(facts, existing);
+				for (const reason of [...new Set(rejected.map((r) => r.reason))]) {
+					console.warn(`[sediment] skipped ${rejected.filter((r) => r.reason === reason).length} fact(s): ${reason}`);
+				}
+				for (const fact of admitted) {
+					this.knowledge.saveMemory({
+						title: fact.title,
+						content: fact.content,
+						scope: scope === "profile" ? null : scope,
+						owner,
+						summary: fact.title.slice(0, 120),
+					});
+				}
+				if (admitted.length > 0) {
+					console.warn(`[sediment] saved ${admitted.length} fact(s) scope=${scope} conversation=${conversationId}`);
+				}
+			} catch (err) {
+				if (!String((err as Error)?.message).includes("abort")) {
+					console.warn("[sediment] auto-sedimentation failed:", err instanceof Error ? err.message : err);
+				}
+			} finally {
+				this.endSideLlmCall(conversationId);
+				this.sedimentInFlight.delete(conversationId);
+			}
+		})();
 	}
 
 	/**
@@ -3519,6 +3639,21 @@ export class EmployeeEngine implements EmployeeRuntime {
 			const described = describeAbortReason(abortReason);
 			if (described) outError = outError ? `${described}（系统错误：${outError}）` : described;
 		}
+
+		// Post-turn auto-sedimentation (user ruling 2026-11-24): best-effort capture
+		// of reusable facts shared in this chat. Fire-and-forget AFTER delivery &
+		// telemetry; ephemeral eval/learn passes and narration-only turns have no
+		// trustworthy assistant content to sediment.
+		if (!ctx?.ephemeral && !narrationSuppressed) {
+			this.autoSedimentTurn({
+				conversationId,
+				startedAt: turnStartedAt,
+				actor: ctx?.actor,
+				hardError: outError,
+				deterministic,
+			});
+		}
+
 		return { reply, error: outError, deterministic, narrationSuppressed, narrationNoted };
 	}
 

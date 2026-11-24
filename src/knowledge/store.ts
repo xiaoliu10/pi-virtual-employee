@@ -771,13 +771,16 @@ export class KnowledgeContentStore {
 		review_status: string;
 		archived: number;
 		superseded_by: string | null;
+		hit_count: number;
+		last_used_at: number | null;
+		updated_at: number;
 	}> {
-		const map = new Map<string, { confidence: number; review_status: string; archived: number; superseded_by: string | null }>();
+		const map = new Map<string, { confidence: number; review_status: string; archived: number; superseded_by: string | null; hit_count: number; last_used_at: number | null; updated_at: number }>();
 		if (ids.length === 0) return map;
 		const placeholders = ids.map(() => "?").join(",");
 		const rows = this.db
 			.prepare(
-				`SELECT id, confidence, review_status, archived, superseded_by FROM kb_entries WHERE id IN (${placeholders})`,
+				`SELECT id, confidence, review_status, archived, superseded_by, hit_count, last_used_at, updated_at FROM kb_entries WHERE id IN (${placeholders})`,
 			)
 			.all(...ids) as {
 				id: string;
@@ -785,6 +788,9 @@ export class KnowledgeContentStore {
 				review_status: string;
 				archived: number;
 				superseded_by: string | null;
+				hit_count: number;
+				last_used_at: number | null;
+				updated_at: number;
 			}[];
 		for (const r of rows) {
 			map.set(r.id, {
@@ -792,6 +798,9 @@ export class KnowledgeContentStore {
 				review_status: r.review_status,
 				archived: r.archived,
 				superseded_by: r.superseded_by,
+				hit_count: r.hit_count,
+				last_used_at: r.last_used_at,
+				updated_at: r.updated_at,
 			});
 		}
 		return map;
@@ -868,8 +877,62 @@ export class KnowledgeContentStore {
 
 	/** Soft-archive: drop chunks (so retrieval skips it) but keep the entry recoverable. */
 	archiveEntry(id: string): void {
+		const entry = this.db.prepare("SELECT archived FROM kb_entries WHERE id = ?").get(id) as
+			| { archived: number }
+			| undefined;
+		if (!entry || entry.archived) return; // already archived: don't reset its retention clock
 		this.deleteChunks(MANUAL_SOURCE, id);
-		this.db.prepare("UPDATE kb_entries SET archived = 1 WHERE id = ?").run(id);
+		// Stamp updated_at to the archival moment. Recall-decay's hard-delete window
+		// is measured from COALESCE(last_used_at, updated_at), so a zero-recall entry
+		// keeps its full deleteAfterArchivedDays recovery window starting NOW, instead
+		// of being deleted in the same sweep that just archived it (field bug found by
+		// test-recall-decay: a 120-day-old entry was archived then instantly deleted).
+		this.db.prepare("UPDATE kb_entries SET archived = 1, updated_at = ? WHERE id = ?").run(Date.now(), id);
+	}
+
+	/**
+	 * Recall-decay sweep (user ruling 2026-11-24): entries with ZERO recall that
+	 * have stayed cold past `archiveAfterDays` are soft-archived (recoverable);
+	 * already-archived entries untouched for `deleteAfterArchivedDays` are hard
+	 * deleted. Any entry ever recalled (hit_count > 0) is never touched. Pure DB
+	 * work — the pure classification lives in auto-sediment.ts and is
+	 * unit-tested; this mirrors its boundaries in SQL.
+	 */
+	applyRecallDecay(archiveAfterDays: number, deleteAfterArchivedDays: number, now = Date.now()): {
+		archived: string[];
+		deleted: string[];
+	} {
+		const day = 24 * 60 * 60_000;
+		const archiveCutoff = now - archiveAfterDays * day;
+		const deleteCutoff = now - deleteAfterArchivedDays * day;
+		const archived: string[] = [];
+		const deleted: string[] = [];
+		const txn = this.db.transaction(() => {
+			const coldActive = this.db
+				.prepare(
+					`SELECT id FROM kb_entries
+					 WHERE archived = 0 AND COALESCE(hit_count, 0) = 0
+					   AND created_at <= ? AND COALESCE(last_used_at, updated_at) <= ?`,
+				)
+				.all(archiveCutoff, archiveCutoff) as { id: string }[];
+			for (const row of coldActive) {
+				this.archiveEntry(row.id);
+				archived.push(row.id);
+			}
+			const coldArchived = this.db
+				.prepare(
+					`SELECT id FROM kb_entries
+					 WHERE archived = 1 AND COALESCE(hit_count, 0) = 0
+					   AND COALESCE(last_used_at, updated_at) <= ?`,
+				)
+				.all(deleteCutoff) as { id: string }[];
+			for (const row of coldArchived) {
+				this.deleteEntry(row.id);
+				deleted.push(row.id);
+			}
+		});
+		txn();
+		return { archived, deleted };
 	}
 
 	/** Restore an archived entry: un-archive and rebuild its chunks so retrieval sees it again. */

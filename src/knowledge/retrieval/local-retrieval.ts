@@ -103,6 +103,21 @@ export class LocalRetrievalProvider implements RetrievalProvider {
 			const pending = m?.review_status === "pending";
 			let score = s.score * (0.6 + 0.8 * confidence);
 			if (pending) score *= 0.7;
+			// Recall-decay weighting (user ruling 2026-11-24): frequently recalled facts
+			// must outrank equally relevant but never-used ones. Log1p keeps the boost
+			// bounded (cap +0.5) so a high hit count cannot swamp text relevance, and a
+			// recency prior up-weights facts used in the last day. Cold, never-recalled
+			// entries stay at factor 1.0 — they are demoted later by the decay sweep,
+			// not silently hidden from retrieval.
+			if (m) {
+				const hits = Math.max(0, m.hit_count ?? 0);
+				if (hits > 0) score *= 1 + Math.min(0.5, Math.log1p(hits) / 4);
+				const touched = m.last_used_at ?? m.updated_at ?? 0;
+			if (touched > 0) {
+				const ageDays = Math.max(0, Date.now() - touched) / (24 * 60 * 60 * 1000);
+				score *= 1 + 1 / (1 + ageDays); // ≤2 for a just-touched entry, →1 as it ages
+			}
+			}
 			return {
 				row: s.row,
 				score,

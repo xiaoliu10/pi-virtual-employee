@@ -413,6 +413,20 @@ export class KnowledgeService {
 		return pending;
 	}
 
+	/**
+	 * Recall-decay sweep driven by the auto-sediment config: zero-recall cold
+	 * entries are archived first, then long-archived cold entries hard-deleted.
+	 * Returns the affected ids so callers can log the exact housekeeping done.
+	 */
+	applyRecallDecay(now = Date.now()): { archived: string[]; deleted: string[] } {
+		const cfg = this.kb().autoSediment;
+		return this.store.applyRecallDecay(
+			Math.max(1, Math.floor(cfg.archiveAfterDays) || 90),
+			Math.max(1, Math.floor(cfg.deleteAfterArchivedDays) || 30),
+			now,
+		);
+	}
+
 	private async runConsolidation(): Promise<ConsolidateReport> {
 		if (!this.llm) {
 			return { merged: 0, archived: 0, derived: 0, retagged: 0, skipped: 0, error: "llm 未接入" };

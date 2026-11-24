@@ -58,6 +58,8 @@ export function KnowledgeSection({ kb, suppliers, onUpdate }: Props) {
 	const setEmbedding = (patch: Partial<KbConfig["local"]["embedding"]>) =>
 		setLocal({ embedding: { ...kb.local.embedding, ...patch } });
 	const setLearn = (patch: Partial<KbConfig["learn"]>) => setKb({ learn: { ...kb.learn, ...patch } });
+	const setAutoSediment = (patch: Partial<KbConfig["autoSediment"]>) =>
+		setKb({ autoSediment: { ...kb.autoSediment, ...patch } });
 	const setResearch = (patch: Partial<KbConfig["research"]>) =>
 		setKb({ research: { ...kb.research, ...patch } });
 
@@ -640,6 +642,28 @@ export function KnowledgeSection({ kb, suppliers, onUpdate }: Props) {
 								)}
 							</div>
 						</div>
+					</div>
+				</Card>
+
+				{/* 对话自动沉淀 + 召回衰减 */}
+				<Card title="对话自动沉淀与召回衰减" desc="每轮群聊/单聊结束后，旁路抽取对方提供的可长期复用事实并写入对应记忆，不依赖模型主动调用工具；零召回的冷数据自动降级，先归档后硬删。">
+					<div className="space-y-4">
+						<label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-200 bg-[#f7f8fa] px-4 py-3">
+							<div>
+								<div className="text-sm font-medium text-slate-800">启用对话自动沉淀</div>
+								<div className="mt-0.5 text-xs text-slate-400">每轮结束后自动抽取长期事实（群聊→群记忆，单聊→个人记忆，控制台→全配置共享）；密码/令牌/验证码等凭据与短效信息会被拦截，不写入。</div>
+							</div>
+							<input type="checkbox" checked={kb.autoSediment.enabled} onChange={(e) => setAutoSediment({ enabled: e.target.checked })} className="h-5 w-5 accent-blue-500" />
+						</label>
+						<div className="grid grid-cols-2 gap-4">
+							<Field label="零召回多少天后归档" hint="从未被检索命中且超过该天数的条目先软归档，可在下方归档区恢复；被召回过的条目永不自动淘汰。">
+								<input type="number" min={1} value={kb.autoSediment.archiveAfterDays} onChange={(e) => setAutoSediment({ archiveAfterDays: Number(e.target.value) || 90 })} className={inputCls} />
+							</Field>
+							<Field label="归档后多少天硬删" hint="软归档条目继续零召回超过该天数后彻底删除。">
+								<input type="number" min={1} value={kb.autoSediment.deleteAfterArchivedDays} onChange={(e) => setAutoSediment({ deleteAfterArchivedDays: Number(e.target.value) || 30 })} className={inputCls} />
+							</Field>
+						</div>
+						<p className="text-xs leading-relaxed text-slate-400">排序：被频繁召回、近期使用的条目在同等相关性下权重更高；冷条目不会被隐藏，仅按上面的节奏归档/删除。</p>
 					</div>
 				</Card>
 

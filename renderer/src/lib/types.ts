@@ -136,6 +136,11 @@ export interface KbConfig {
 		enabled: boolean;
 		consolidate: { enabled: boolean; intervalMinutes: number; batch: number };
 	};
+	autoSediment: {
+		enabled: boolean;
+		archiveAfterDays: number;
+		deleteAfterArchivedDays: number;
+	};
 	manage: { enabled: boolean };
 	research: { enabled: boolean; engine: "bing" | "custom" };
 }

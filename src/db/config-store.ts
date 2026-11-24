@@ -198,6 +198,19 @@ export interface KbConfig {
 		enabled: boolean;
 		consolidate: { enabled: boolean; intervalMinutes: number; batch: number };
 	};
+	/**
+	 * Automatic post-turn sedimentation of reusable facts shared in any chat
+	 * (group or 1:1), plus recall-decay archival / hard delete. Independent of
+	 * the model-tool `learn.enabled` gate so valuable facts are captured even
+	 * when the model forgets to call save_to_knowledge.
+	 */
+	autoSediment: {
+		enabled: boolean;
+		/** Days with zero recall before an active entry is soft-archived. */
+		archiveAfterDays: number;
+		/** Additional days an archived entry stays recoverable before hard delete. */
+		deleteAfterArchivedDays: number;
+	};
 	/** Whether the employee may curate the knowledge base mid-conversation (list/archive/delete/restore entries). */
 	manage: {
 		enabled: boolean;
@@ -756,6 +769,10 @@ export const DEFAULTS: AppConfig = {
 			enabled: false,
 			consolidate: { enabled: false, intervalMinutes: 360, batch: 40 },
 		},
+		// Auto-sedimentation defaults ON (user ruling 2026-11-24): facts shared in
+		// group / 1:1 chats are captured without relying on the model to call a
+		// tool. Decay stays conservative (90d cold → archive, +30d → delete).
+		autoSediment: { enabled: true, archiveAfterDays: 90, deleteAfterArchivedDays: 30 },
 		manage: { enabled: true },
 		// Web research on by default (field 2026-10-06: the employee reported having
 		// "no web tool"). Bing is the zero-config engine: no key, reachable from
