@@ -1738,8 +1738,17 @@ export class EmployeeEngine implements EmployeeRuntime {
 		await this.compactWorkLedger(conversationId, agent);
 	}
 
-	/** Conversations with an in-flight sedimentation side call — never stack two. */
-	private sedimentInFlight = new Set<string>();
+	/**
+	 * Per-conversation serialization chain for post-turn sedimentation. Each turn
+	 * snapshots its OWN transcript and actor synchronously, then its processing job
+	 * is appended here so side LLM calls never overlap for one conversation while
+	 * every turn — including ones finishing while another job runs — is still
+	 * processed with its own verified identity. This replaces a naive in-flight
+	 * guard, which dropped turns that finished during the 120s side call, and a
+	 * time watermark, which could merge two different senders' facts in a group and
+	 * misattribute their memory scope/owner.
+	 */
+	private sedimentChain = new Map<string, Promise<void>>();
 
 	/**
 	 * Post-turn auto-sedimentation (user ruling 2026-11-24): capture reusable facts
@@ -1771,7 +1780,6 @@ export class EmployeeEngine implements EmployeeRuntime {
 			return;
 		}
 		if (cfg?.enabled === false) return;
-		if (this.sedimentInFlight.has(conversationId)) return;
 		// Capability gate: a host without a full KnowledgeService (headless test
 		// doubles, degraded wiring) cannot persist memory. Bail BEFORE issuing the
 		// side LLM call — otherwise the extraction request would still consume the
@@ -1782,74 +1790,99 @@ export class EmployeeEngine implements EmployeeRuntime {
 			peekMemoryTitles?: unknown;
 		};
 		if (typeof kb.saveMemory !== "function" || typeof kb.peekMemoryTitles !== "function") return;
-		this.sedimentInFlight.add(conversationId);
-		void (async () => {
-			const signal = this.beginSideLlmCall(conversationId, 120_000);
-			try {
-				// Small lookback so the user row stamped in the same tick as the
-				// previous reply is still included; cap keeps the side call small.
-				const rows = this.history.listMessagesSince(conversationId, startedAt - 1_000, 40);
-				const transcript = rows
-					.filter((r) => r.content && r.content.trim())
-					.map((r) => `${r.role === "user" ? "user" : "assistant"}: ${r.content}`)
-					.join("\n")
-					.slice(-12_000);
-				if (transcript.trim().length < 16) return;
-				const reply = await this.complete(SEDIMENT_SYSTEM, buildSedimentPrompt(transcript), { signal, timeoutMs: 120_000 });
-				const facts = parseSedimentReply(reply);
-				if (facts.length === 0) return;
 
-				const local = isLocalConversation(conversationId);
-				const ctx = deriveMemoryContext(actor, conversationId);
-				const role: Role = local
-					? "admin"
-					: actor?.channel === "widget"
-						? (actor.verifiedRole && ["admin", "operator", "viewer"].includes(actor.verifiedRole) ? actor.verifiedRole : "viewer")
-						: resolveRole(this.config, actor?.senderId);
-				// Resolve the effective scope with the SAME downgrade rules as the
-				// remember tool, so this backstop can never exceed the sender's rights.
-				let scope: MemoryScope = "person";
-				if (local) scope = "profile";
-				else if (actor?.chatType === "group") {
-					const operatorOrAbove = ROLE_RANK[role] >= ROLE_RANK.operator;
-					if (ctx.conversationOwner && operatorOrAbove) scope = "conversation";
-					else scope = "person"; // fail safe to personal, never widen
-				}
-				const owner = ownerForScope(scope, ctx);
-				if (scope !== "profile" && !owner) return; // no verified actor → fail closed
+		// Snapshot THIS turn's transcript and identity SYNCHRONOUSLY, before the
+		// async job. A group serves many senders: capturing the actor here means a
+		// queued job always writes under the exact verified identity (and thus the
+		// exact scope/owner) of the turn that produced the facts, never the next
+		// turn's sender. The 1s lookback keeps a same-tick user row; the char cap
+		// keeps the side call small.
+		let transcript = "";
+		try {
+			transcript = this.history
+				.listMessagesSince(conversationId, startedAt - 1_000, 40)
+				.filter((r) => r.content && r.content.trim())
+				.map((r) => `${r.role === "user" ? "user" : "assistant"}: ${r.content}`)
+				.join("\n")
+				.slice(-12_000);
+		} catch {
+			return;
+		}
+		if (transcript.trim().length < 16) return;
 
-				// Dedupe against titles already visible in this exact write context
-				// (read-only preview; does not inflate hit_count).
-				const existing = new Set(
-					this.knowledge
-						.peekMemoryTitles({ personOwner: ctx.personOwner, conversationOwner: ctx.conversationOwner }, 200)
-						.map((m) => m.title),
-				);
-				const { admitted, rejected } = admitSedimentedFacts(facts, existing);
-				for (const reason of [...new Set(rejected.map((r) => r.reason))]) {
-					console.warn(`[sediment] skipped ${rejected.filter((r) => r.reason === reason).length} fact(s): ${reason}`);
-				}
-				for (const fact of admitted) {
-					this.knowledge.saveMemory({
-						title: fact.title,
-						content: fact.content,
-						scope: scope === "profile" ? null : scope,
-						owner,
-						summary: fact.title.slice(0, 120),
-					});
-				}
-				if (admitted.length > 0) {
-					console.warn(`[sediment] saved ${admitted.length} fact(s) scope=${scope} conversation=${conversationId}`);
-				}
-			} catch (err) {
-				if (!String((err as Error)?.message).includes("abort")) {
-					console.warn("[sediment] auto-sedimentation failed:", err instanceof Error ? err.message : err);
-				}
-			} finally {
-				this.endSideLlmCall(conversationId);
-				this.sedimentInFlight.delete(conversationId);
+		// Serialize per conversation: never run two side LLM calls at once, but
+		// never drop a turn either. Each job chains onto the previous one, so turns
+		// finishing while a job runs are processed in order with their own snapshot.
+		const previous = this.sedimentChain.get(conversationId) ?? Promise.resolve();
+		const job = previous
+			.catch(() => {}) // a failed job must not break the chain
+			.then(() => this.runSedimentJob(conversationId, transcript, actor));
+		// Drop the settled chain entry so the Map does not grow without bound.
+		const prune = job
+			.catch(() => {})
+			.then(() => {
+				if (this.sedimentChain.get(conversationId) === prune) this.sedimentChain.delete(conversationId);
+			});
+		this.sedimentChain.set(conversationId, prune);
+	}
+
+	/** One queued sedimentation job: extract → admit → write, fully best-effort. */
+	private async runSedimentJob(conversationId: string, transcript: string, actor?: InboundActor): Promise<void> {
+		const signal = this.beginSideLlmCall(conversationId, 120_000);
+		try {
+			const reply = await this.complete(SEDIMENT_SYSTEM, buildSedimentPrompt(transcript), { signal, timeoutMs: 120_000 });
+			const facts = parseSedimentReply(reply);
+			if (facts.length === 0) return;
+
+			const local = isLocalConversation(conversationId);
+			const ctx = deriveMemoryContext(actor, conversationId);
+			const role: Role = local
+				? "admin"
+				: actor?.channel === "widget"
+					? (actor.verifiedRole && ["admin", "operator", "viewer"].includes(actor.verifiedRole) ? actor.verifiedRole : "viewer")
+					: resolveRole(this.config, actor?.senderId);
+			// Resolve the effective scope with the SAME downgrade rules as the
+			// remember tool, so this backstop can never exceed the sender's rights.
+			let scope: MemoryScope = "person";
+			if (local) scope = "profile";
+			else if (actor?.chatType === "group") {
+				const operatorOrAbove = ROLE_RANK[role] >= ROLE_RANK.operator;
+				if (ctx.conversationOwner && operatorOrAbove) scope = "conversation";
+				else scope = "person"; // fail safe to personal, never widen
 			}
-		})();
+			const owner = ownerForScope(scope, ctx);
+			if (scope !== "profile" && !owner) return; // no verified actor → fail closed
+
+			// Dedupe against titles already visible in this exact write context
+			// (read-only preview; does not inflate hit_count).
+			const existing = new Set(
+				this.knowledge
+					.peekMemoryTitles({ personOwner: ctx.personOwner, conversationOwner: ctx.conversationOwner }, 200)
+					.map((m) => m.title),
+			);
+			const { admitted, rejected } = admitSedimentedFacts(facts, existing);
+			for (const reason of [...new Set(rejected.map((r) => r.reason))]) {
+				console.warn(`[sediment] skipped ${rejected.filter((r) => r.reason === reason).length} fact(s): ${reason}`);
+			}
+			for (const fact of admitted) {
+				this.knowledge.saveMemory({
+					title: fact.title,
+					content: fact.content,
+					scope: scope === "profile" ? null : scope,
+					owner,
+					summary: fact.title.slice(0, 120),
+				});
+			}
+			if (admitted.length > 0) {
+				console.warn(`[sediment] saved ${admitted.length} fact(s) scope=${scope} conversation=${conversationId}`);
+			}
+		} catch (err) {
+			if (!String((err as Error)?.message).includes("abort")) {
+				console.warn("[sediment] auto-sedimentation failed:", err instanceof Error ? err.message : err);
+			}
+		} finally {
+			this.endSideLlmCall(conversationId);
+		}
 	}
 
 	/**

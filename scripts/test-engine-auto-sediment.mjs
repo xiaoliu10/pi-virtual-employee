@@ -215,3 +215,89 @@ test("an ephemeral (eval) turn does not sediment", async (t) => {
 	await settle();
 	assert.deepEqual(saved, [], "ephemeral turns leave no memory behind");
 });
+
+// Regression for the serialization redesign: when a sedimentation job is still
+// running, a second turn finishing in the SAME conversation must be QUEUED (not
+// dropped) and processed with its OWN actor, so two different group senders can
+// never have their facts written under each other's identity.
+test("back-to-back turns while a job runs are queued and keep each turn's actor", async (t) => {
+	const db = new DatabaseSync(":memory:");
+	db.exec("CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
+	db.exec("CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, model_supplier_id TEXT, model_model_id TEXT, origin TEXT NOT NULL DEFAULT 'console');");
+	db.exec("CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, created_at INTEGER NOT NULL);");
+	db.exec("CREATE TABLE IF NOT EXISTS conversation_members (conversation_id TEXT NOT NULL, staff_id TEXT NOT NULL, name TEXT, first_seen_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, message_count INTEGER NOT NULL, PRIMARY KEY (conversation_id, staff_id));");
+	t.after(() => db.close());
+	const config = new ConfigStore(db);
+	const history = new HistoryStore(db);
+	const saved = [];
+	const knowledgeStub = {
+		listMemoryIndex: () => [],
+		listScopedMemoryIndex: () => [],
+		peekMemoryTitles: () => [],
+		saveMemory: (input) => { saved.push(input); return { id: `m${saved.length}`, merged: false }; },
+	};
+	const stub = {};
+
+	// Gate the FIRST sediment side call so it stays in-flight while turn 2 ends.
+	let releaseFirst;
+	const firstSedimentGate = new Promise((res) => { releaseFirst = res; });
+	let sedimentCalls = 0;
+	const streamFn = async (_model, context) => {
+		const text = JSON.stringify(context ?? []);
+		const isSediment = text.includes(SEDIMENT_MARKER);
+		let payload;
+		if (isSediment) {
+			sedimentCalls += 1;
+			if (sedimentCalls === 1) await firstSedimentGate; // hold turn-1 job open
+			const fact = sedimentCalls === 1
+				? { title: "甲的规则", content: "甲要求日报每天早上九点发。" }
+				: { title: "乙的规则", content: "乙要求周报用表格不要段落。" };
+			payload = JSON.stringify({ facts: [fact] });
+		} else {
+			payload = "好的。";
+		}
+		return {
+			async *[Symbol.asyncIterator]() {},
+			result: async () => ({ role: "assistant", content: [{ type: "text", text: payload }], stopReason: "stop" }),
+		};
+	};
+	const engine = new EmployeeEngine(config, history, knowledgeStub, stub, stub, stub, stub, stub, stub, {
+		builtinSkillsDir: dir,
+		userSkillsDir: dir,
+	}, { credentialStore: new FileCredentialStore({ authPath: join(dir, `auth-${Math.random().toString(36).slice(2)}.json`) }), streamFn });
+	config.update({
+		model: {
+			suppliers: [{ id: "s", name: "S", enabled: true, apiType: "openai-completions", baseUrl: "https://x.invalid", apiKey: "k", models: ["m"] }],
+			defaultSupplierId: "s",
+			defaultModelId: "m",
+		},
+		kb: { autoSediment: { enabled: true, archiveAfterDays: 90, deleteAfterArchivedDays: 30 } },
+	});
+
+	const cid = "dt:group-busy";
+	const agent = engine.getOrCreateSession(cid);
+	// Turn 1 (sender 甲): its sediment job blocks on the gate.
+	await engine.send(agent, "甲：日报每天早上九点发。", {
+		actor: { senderId: "staff-jia", channel: "dingtalk", chatType: "group" },
+	});
+	// Turn 2 (sender 乙) finishes WHILE turn-1's job is still in-flight. It must
+	// queue, not be dropped, and keep 乙's identity.
+	await engine.send(agent, "乙：周报用表格不要段落。", {
+		actor: { senderId: "staff-yi", channel: "dingtalk", chatType: "group" },
+	});
+	// Before releasing the gate only turn-1's side call has run; nothing saved yet.
+	assert.equal(sedimentCalls, 1, "the second job is queued behind the running one, not overlapping");
+	assert.deepEqual(saved, []);
+	releaseFirst();
+	// Drain the chain (two jobs, the second resolves after the first).
+	for (let i = 0; i < 50 && saved.length < 2; i += 1) await settle();
+	assert.equal(saved.length, 2, "neither turn's facts were lost");
+	assert.equal(saved[0].title, "甲的规则");
+	assert.equal(saved[1].title, "乙的规则");
+	// Both are viewer group senders → downgraded to person scope, each with its
+	// OWN verified owner. The queue must not misattribute 乙's fact to 甲.
+	assert.equal(saved[0].scope, "person");
+	assert.equal(saved[1].scope, "person");
+	assert.ok(saved[0].owner?.endsWith("staff-jia"), `got ${saved[0].owner}`);
+	assert.ok(saved[1].owner?.endsWith("staff-yi"), `got ${saved[1].owner}`);
+});
