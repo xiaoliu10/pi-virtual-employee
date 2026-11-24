@@ -978,6 +978,46 @@ test("summary telemetry distinguishes budget stops, step caps and empty model ou
 	]);
 });
 
+for (const accept of [true, false]) {
+	test(`provider rejects a locally fitting summary: bounded tighter continuation (accept=${accept})`, async (t) => {
+		const { engine, config } = makeEngine(t);
+		supplierConfig(config);
+		const agent = engine.getOrCreateSession("provider-overflow");
+		agent.state.model = { ...agent.state.model, contextWindow: 64000, maxTokens: 8000 };
+		const overflow = "400: This model's maximum context length is 64000 tokens";
+		const estimates = [];
+		let prompts = 0;
+		const anchor = { role: "user", content: "finish the synthetic task" };
+		const call = { role: "assistant", content: [{ type: "toolCall", id: "once", name: "fixture", arguments: {} }] };
+		const capture = () => {
+			assert.equal(agent.state.messages[0], anchor);
+			assert.ok(agent.state.messages.includes(call));
+			assert.equal(agent.state.messages.at(-1).toolCallId, "once");
+			estimates.push(estimateTokensSafe(agent.state.messages));
+			agent.state.errorMessage = overflow;
+			agent.state.messages.push({ role: "assistant", content: [], stopReason: "error" });
+		};
+		agent.prompt = async () => {
+			prompts++;
+			agent.state.messages = [anchor, call, { role: "toolResult", toolCallId: "once", content: [{ type: "text", text: "始" + "甲".repeat(18000) + "终" }] }];
+			capture();
+		};
+		agent.continue = async () => {
+			assert.match(agent.state.messages.at(-1).content[0].text, /^始[\s\S]*终$/);
+			capture();
+			if (accept && estimates.length === 3) {
+				agent.state.errorMessage = undefined;
+				agent.state.messages.splice(-1, 1, { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" });
+			}
+		};
+		await engine.promptWithRetry(agent, undefined, "provider-overflow", "task");
+		assert.equal(prompts, 1);
+		assert.equal(estimates.length, 3);
+		assert.ok(estimates[2] < estimates[1] && estimates[1] < estimates[0]);
+		assert.equal(agent.state.errorMessage, accept ? undefined : overflow);
+	});
+}
+
 test("mid-turn recovery fits one oversized tool response and preserves its call and task", async (t) => {
 	const { engine, config } = makeEngine(t);
 	supplierConfig(config);

@@ -4170,10 +4170,25 @@ export class EmployeeEngine implements EmployeeRuntime {
 			// The relay may report the overflow as an in-turn error rather than throwing.
 			// Same recovery: shrink the transcript, then continue the same turn.
 			if (errorText && isContextOverflowError(errorText)) {
-				if (await this.recoverFromContextOverflow(agent)) {
+				this.stripDanglingAssistant(agent);
+				if (!this.turnAborts.has(conversationId) && await this.recoverFromContextOverflow(agent)) {
+					if (this.turnAborts.has(conversationId)) return retries;
 					console.warn("[engine] context overflow reported in-turn: retrying on a compacted transcript");
-					this.stripDanglingAssistant(agent);
 					await agent.continue();
+					retries++;
+					// A locally fitting summary can still be rejected by the tokenizer at
+					// the provider. Bound the second attempt by the rejected request's
+					// size. Resume at the tool result without replaying the user task.
+					if (isContextOverflowError(agent.state.errorMessage ?? "") && !this.turnAborts.has(conversationId)) {
+						this.stripDanglingAssistant(agent);
+						const before = estimateTokensSafe(agent.state.messages);
+						const target = Math.floor(before / 2);
+						if (agent.state.messages.at(-1)?.role === "toolResult" && fitToolResultText(agent, target)) {
+							console.warn(`[engine] provider rejected compacted context (~${before} locally); continuing with shortened tool output (~${estimateTokensSafe(agent.state.messages)})`);
+							await agent.continue();
+							retries++;
+						}
+					}
 					return retries;
 				}
 				// Unrecoverable overflow is NOT transient (review M1): a retry

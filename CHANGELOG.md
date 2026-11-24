@@ -4,6 +4,16 @@
 
 开源前的内部迭代细节不在此逐一罗列（完整历史见 git log）；以下从开源基线版本开始记录。
 
+## 0.2.240
+
+### English
+
+- When a provider rejects a compacted tool turn for exceeding its context window, VE can shorten long tool results again and resume once from the existing tool result. The retry requires the estimated input to fall below half the size of the rejected request. (#239)
+
+### 中文
+
+- 工具回合压缩后若仍被网关判定超限，VE 可再次缩短长文本工具结果。完整输入的估算量降至上次被拒请求的一半以下时，从已有工具结果再续跑一次。（#239）
+
 ## 0.2.239
 
 ### English
