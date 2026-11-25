@@ -144,6 +144,30 @@ export class KnowledgeService {
 	}
 
 	/**
+	 * Verbatim conversation sedimentation: store a person's raw message with no
+	 * LLM generalization, deduping on the FULL content within the same
+	 * scope/owner (a repeat is a no-op, never an overwrite). See
+	 * KnowledgeContentStore.saveRawUserMemory for the exact contract.
+	 */
+	saveRawUserMemory(input: {
+		content: string;
+		scope?: string | null;
+		owner?: string | null;
+		title: string;
+		summary?: string;
+	}): { id: string; created: boolean } {
+		const result = this.store.saveRawUserMemory({
+			content: input.content,
+			scope: input.scope ?? null,
+			owner: input.owner ?? null,
+			title: input.title,
+			summary: input.summary,
+		});
+		void this.maybeAutoIndex();
+		return result;
+	}
+
+	/**
 	 * Compact memory index for prompt injection (one line per entry), scope-filtered.
 	 *
 	 * `query`: the current user message. When present, recall is RELEVANCE
@@ -411,6 +435,20 @@ export class KnowledgeService {
 		});
 		this.consolidating = pending;
 		return pending;
+	}
+
+	/**
+	 * Recall-decay sweep driven by the auto-sediment config: zero-recall cold
+	 * entries are archived first, then long-archived cold entries hard-deleted.
+	 * Returns the affected ids so callers can log the exact housekeeping done.
+	 */
+	applyRecallDecay(now = Date.now()): { archived: string[]; deleted: string[] } {
+		const cfg = this.kb().autoSediment;
+		return this.store.applyRecallDecay(
+			Math.max(1, Math.floor(cfg.archiveAfterDays) || 90),
+			Math.max(1, Math.floor(cfg.deleteAfterArchivedDays) || 30),
+			now,
+		);
 	}
 
 	private async runConsolidation(): Promise<ConsolidateReport> {

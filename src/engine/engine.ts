@@ -76,7 +76,7 @@ export function formatCapHitReply(max: number, capSummary: string | null | undef
 }
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { Api, AuthInteraction, AuthPrompt, AuthEvent, CredentialStore, ImageContent, Model, MutableModels, TextContent, ThinkingLevel } from "@earendil-works/pi-ai";
-import type { ConfigStore, Supplier } from "../db/config-store.js";
+import type { ConfigStore, Supplier, AppConfig } from "../db/config-store.js";
 import { AUTH_CATALOG_PROVIDER_IDS, AUTH_PROVIDER_LABELS, type AuthCatalogEntry, type AuthCatalogProviderId, type AuthCatalogResponse, type AuthLoginState, type AuthPromptView, type AuthQuotaResponse } from "../shared/auth.js";
 import { FileCredentialStore, resolveAuthPath } from "./credential-store.js";
 import { parseZaiQuota, zaiQuotaUrl } from "./auth-quota.js";
@@ -90,7 +90,8 @@ import type { ProposalStore } from "./proposals.js";
 import type { PromptLab } from "../db/prompt-lab.js";
 import type { InboundActor } from "../im/types.js";
 import type { KnowledgeService } from "../knowledge/knowledge-service.js";
-import { deriveMemoryContext } from "../knowledge/memory-scope.js";
+import { deriveMemoryContext, ownerForScope, type MemoryScope } from "../knowledge/memory-scope.js";
+import { admitRawUserInput, buildRawMemoryTitle } from "../knowledge/auto-sediment.js";
 import type { BrowserService } from "../browser/browser-service.js";
 import type { ComputerService } from "../computer/computer-service.js";
 import type { SchedulerService } from "../scheduler/scheduler-service.js";
@@ -103,7 +104,7 @@ import { containsConcreteCredential } from "../im/credential-egress.js";
 import { LegacySettleGate, legacyGateEligible } from "./legacy-settle-gate.js";
 import type { UpdateOperations } from "./tools/update.js";
 import { hasActiveShellCommands } from "./tools/shell.js";
-import {effectiveAuthorizationRole, ROLE_RANK, checkPermission, isDeclaredAdmin, isLocalConversation} from "../security/permissions.js";
+import {effectiveAuthorizationRole, ROLE_RANK, checkPermission, isDeclaredAdmin, isLocalConversation, resolveRole, type Role} from "../security/permissions.js";
 import { maskId } from "./tools/admin.js";
 import { AuthorizationStore, isAuthorizationPhrase } from "./authorization.js";
 import { computeStallIdleMs } from "../im/watchdog.js";
@@ -1000,6 +1001,19 @@ export class EmployeeEngine implements EmployeeRuntime {
 			// when work actually starts.
 			onTurnStart: (id) => this.progress.beginTurn(id),
 			onTurnEnd: (id) => this.progress.endTurn(id),
+			// Durable turns return through durableRuntime.send, never reaching the
+			// legacy send() tail — wire the same post-turn sedimentation here so the
+			// default kernel gets the same auto-memory behaviour. The hook reuses the
+			// exact gating (error/deterministic/work, config, capability) and the same
+			// per-conversation serialization chain as the legacy path.
+			onTurnSettled: (id, settledCtx, result, _startedAt, userText) =>
+				this.autoSedimentTurn({
+					conversationId: id,
+					actor: settledCtx?.actor,
+					hardError: result.error,
+					deterministic: result.deterministic ?? false,
+					userText,
+				}),
 		});
 		return this.durableRuntime;
 	}
@@ -1730,6 +1744,137 @@ export class EmployeeEngine implements EmployeeRuntime {
 			return;
 		}
 		await this.compactWorkLedger(conversationId, agent);
+	}
+
+	/**
+	 * Per-conversation serialization chain for post-turn sedimentation. Each turn
+	 * snapshots its OWN transcript and actor synchronously, then its processing job
+	 * is appended here so side LLM calls never overlap for one conversation while
+	 * every turn — including ones finishing while another job runs — is still
+	 * processed with its own verified identity. This replaces a naive in-flight
+	 * guard, which dropped turns that finished during the 120s side call, and a
+	 * time watermark, which could merge two different senders' facts in a group and
+	 * misattribute their memory scope/owner.
+	 */
+	private sedimentChain = new Map<string, Promise<void>>();
+
+	/**
+	 * Post-turn auto-sedimentation (user ruling 2026-11-24): capture reusable facts
+	 * a person shares in group / 1:1 chats even when the model forgot to call
+	 * remember/save_to_knowledge. Fire-and-forget and fully best-effort:
+	 *  - runs AFTER the reply is delivered and telemetry is recorded, so it can
+	 *    never delay or break the answer;
+	 *  - a tool-free side LLM call under the watchdog life signal;
+	 *  - deterministic admission gate (secrets / short-lived / dedupe) before any
+	 *    write;
+	 *  - reuses the scoped-memory trust boundary: group→conversation (operator+),
+	 *    1:1→person, console→profile; never widens an owner.
+	 */
+	/**
+	 * Post-turn auto-sedimentation (user ruling 2026-11-24): persist what a
+	 * PERSON said in chat VERBATIM. No LLM, no generalization, no value/short-
+	 * lived judgement — the raw user text is stored as scoped memory; the only
+	 * refusal is the project-wide secret red line. Fire-and-forget and fully
+	 * best-effort, reusing the scoped-memory trust boundary (group→conversation
+	 * for operator+, 1:1→person, console→profile; never widens an owner).
+	 */
+	private autoSedimentTurn(input: {
+		conversationId: string;
+		actor?: InboundActor;
+		hardError?: string;
+		deterministic: boolean;
+		userText: string;
+	}): void {
+		const { conversationId, userText, actor } = input;
+		// Only real conversations (IM group/1:1, widget, ACP, console) sediment.
+		// A failed / canned turn carries no trustworthy new input. work: autonomous
+		// items already sediment via the [[REMEMBER:]] work-turn path; sched: timed
+		// tasks are unattended machine executions, not a person teaching in chat.
+		if (
+			input.hardError ||
+			input.deterministic ||
+			isWorkConversation(conversationId) ||
+			conversationId.startsWith("sched:")
+		) return;
+		let cfg: AppConfig["kb"]["autoSediment"];
+		try {
+			cfg = this.config.all().kb.autoSediment;
+		} catch {
+			return;
+		}
+		if (cfg?.enabled === false) return;
+		// Capability gate: a host without a full KnowledgeService (headless test
+		// doubles, degraded wiring) cannot persist memory. Bail before queueing.
+		const kb = this.knowledge as unknown as { saveRawUserMemory?: unknown };
+		if (typeof kb.saveRawUserMemory !== "function") return;
+		// Snapshot THIS turn's raw user text and identity SYNCHRONOUSLY. A group
+		// serves many senders: passing the exact inbound string (not a time-window
+		// query) means a queued job can never pick up another person's message, and
+		// the actor captured here is the verified owner the fact is written under.
+		if (!userText || !userText.trim()) return;
+
+		// Serialize per conversation so writes stay ordered; each job keeps its own
+		// snapshot, so a turn finishing while a job runs is queued, never dropped,
+		// and can never be misattributed to the next turn's sender.
+		const previous = this.sedimentChain.get(conversationId) ?? Promise.resolve();
+		const job = previous
+			.catch(() => {}) // a failed job must not break the chain
+			.then(() => this.runSedimentJob(conversationId, userText, actor));
+		// Drop the settled chain entry so the Map does not grow without bound.
+		const prune = job
+			.catch(() => {})
+			.then(() => {
+				if (this.sedimentChain.get(conversationId) === prune) this.sedimentChain.delete(conversationId);
+			});
+		this.sedimentChain.set(conversationId, prune);
+	}
+
+	/** One queued verbatim-sedimentation job: admit → resolve scope → write. Pure DB, no LLM. */
+	private async runSedimentJob(conversationId: string, userText: string, actor?: InboundActor): Promise<void> {
+		try {
+			const admission = admitRawUserInput(userText);
+			if (admission.reason === "empty") return;
+			if (admission.reason === "secret") {
+				console.warn("[sediment] skipped a user message containing a credential/secret — not stored");
+				return;
+			}
+			const content = admission.content;
+
+			const local = isLocalConversation(conversationId);
+			const ctx = deriveMemoryContext(actor, conversationId);
+			const role: Role = local
+				? "admin"
+				: actor?.channel === "widget"
+					? (actor.verifiedRole && ["admin", "operator", "viewer"].includes(actor.verifiedRole) ? actor.verifiedRole : "viewer")
+					: resolveRole(this.config, actor?.senderId);
+			// Resolve the effective scope with the SAME downgrade rules as the
+			// remember tool, so this backstop can never exceed the sender's rights.
+			let scope: MemoryScope = "person";
+			if (local) scope = "profile";
+			else if (actor?.chatType === "group") {
+				const operatorOrAbove = ROLE_RANK[role] >= ROLE_RANK.operator;
+				if (ctx.conversationOwner && operatorOrAbove) scope = "conversation";
+				else scope = "person"; // fail safe to personal, never widen
+			}
+			const owner = ownerForScope(scope, ctx);
+			if (scope !== "profile" && !owner) return; // no verified actor → fail closed
+
+			// Mechanical title from the user's own words — never a model summary. The
+			// FULL verbatim text is always kept in content regardless of title length.
+			const title = buildRawMemoryTitle(content);
+			const result = this.knowledge.saveRawUserMemory({
+				content,
+				scope: scope === "profile" ? null : scope,
+				owner,
+				title,
+				summary: title.slice(0, 120),
+			});
+			if (result.created) {
+				console.warn(`[sediment] stored verbatim user message scope=${scope} conversation=${conversationId}`);
+			}
+		} catch (err) {
+			console.warn("[sediment] verbatim sedimentation failed:", err instanceof Error ? err.message : err);
+		}
 	}
 
 	/**
@@ -3519,6 +3664,20 @@ export class EmployeeEngine implements EmployeeRuntime {
 			const described = describeAbortReason(abortReason);
 			if (described) outError = outError ? `${described}（系统错误：${outError}）` : described;
 		}
+
+		// Post-turn verbatim sedimentation (user ruling 2026-11-24): store the
+		// person's raw input, no LLM/generalization. Fire-and-forget AFTER delivery
+		// & telemetry; ephemeral eval turns and suppressed-narration turns skip it.
+		if (!ctx?.ephemeral && !narrationSuppressed) {
+			this.autoSedimentTurn({
+				conversationId,
+				actor: ctx?.actor,
+				hardError: outError,
+				deterministic,
+				userText: message,
+			});
+		}
+
 		return { reply, error: outError, deterministic, narrationSuppressed, narrationNoted };
 	}
 

@@ -97,6 +97,15 @@ export interface PendingChunk {
 
 export const MANUAL_SOURCE = "manual";
 
+/**
+ * Origin marker for verbatim conversation sedimentation (user ruling
+ * 2026-11-24): raw user inputs stored with NO LLM generalization. Distinct from
+ * 'learned' (model-written memory) so the prompt-injection candidate queries can
+ * exclude these rows — they are retrievable via the knowledge tool but never
+ * auto-injected into context — and so memory consolidation never rewrites them.
+ */
+export const SEDIMENT_ORIGIN = "sediment";
+
 /** Stable source key for an imported document (keyed by display name). */
 export function docSource(displayName: string): string {
 	return "doc:" + displayName;
@@ -210,8 +219,10 @@ export class KnowledgeContentStore {
 		const where = [
 			"archived = 0",
 			"(',' || COALESCE(tags, '') || ',') LIKE '%,memory,%'",
+			"COALESCE(origin, '') != ?",
 			"(" + parts.slice(2).join(" OR ") + ")",
 		];
+		params.unshift(SEDIMENT_ORIGIN);
 		params.push(limit);
 		return this.db
 			.prepare(
@@ -450,9 +461,10 @@ export class KnowledgeContentStore {
 				`SELECT * FROM kb_entries
 				 WHERE archived = 0
 				   AND (',' || COALESCE(tags, '') || ',') LIKE '%,memory,%'
+				   AND COALESCE(origin, '') != ?
 				   AND (${parts.join(" OR ")})`,
 			)
-			.all(...params) as KnowledgeEntry[];
+			.all(SEDIMENT_ORIGIN, ...params) as KnowledgeEntry[];
 	}
 
 	/**
@@ -482,6 +494,56 @@ export class KnowledgeContentStore {
 		summary?: string;
 	}): { id: string; merged: boolean } {
 		return this.db.transaction(() => this.writeMemoryFact(input))();
+	}
+
+	/**
+	 * Verbatim conversation sedimentation (user ruling 2026-11-24): persist a
+	 * person's RAW message with no LLM generalization. Distinct from
+	 * saveMemoryFact:
+	 *  - dedupe is on the FULL content within the same scope/owner, not the
+	 *    title — two different long inputs can share a mechanical title prefix
+	 *    and must never overwrite each other;
+	 *  - a duplicate is a no-op that returns the existing id (never an update,
+	 *    so repeating a phrase does not bump version/updated_at);
+	 *  - origin is 'learned' like other auto-written memory, tagged ',memory,'.
+	 * The caller is responsible for the secret gate and suffix stripping.
+	 */
+	saveRawUserMemory(input: {
+		content: string;
+		scope: string | null;
+		owner: string | null;
+		title: string;
+		summary?: string;
+	}): { id: string; created: boolean } {
+		return this.db.transaction(() => {
+			const content = input.content.trim();
+			const title = input.title.trim();
+			if (!title || !content) throw new Error("title and content are required");
+			if (input.scope && !["profile", "person", "conversation"].includes(input.scope)) throw new Error("unknown memory scope");
+			if ((input.scope === "person" || input.scope === "conversation") && !input.owner) throw new Error("memory owner is required");
+			if ((!input.scope || input.scope === "profile") && input.owner) throw new Error("profile memory cannot have an owner");
+			const scope = input.scope ?? null;
+			const owner = input.owner ?? null;
+			const duplicate = this.db
+				.prepare(
+					"SELECT id FROM kb_entries WHERE archived = 0 AND (',' || COALESCE(tags,'') || ',') LIKE '%,memory,%' " +
+						"AND origin = ? AND content = ? AND COALESCE(memory_scope,'profile') = COALESCE(?,'profile') AND COALESCE(memory_owner,'') = COALESCE(?,'')",
+				)
+				.get(SEDIMENT_ORIGIN, content, scope, owner) as { id: string } | undefined;
+			if (duplicate) return { id: duplicate.id, created: false };
+			const id = randomUUID();
+			const now = Date.now();
+			const tags = ",memory,";
+			const summary = input.summary?.trim() || null;
+			this.db
+				.prepare(
+					"INSERT INTO kb_entries (id,title,tags,content,origin,confidence,review_status,memory_scope,memory_owner,memory_summary,created_at,updated_at) " +
+						"VALUES (?,?,?,?, ?, 0.9, 'approved', ?,?,?, ?,?)",
+				)
+				.run(id, title, tags, content, SEDIMENT_ORIGIN, scope, owner, summary, now, now);
+			this.replaceEntryChunks(id, MANUAL_SOURCE, title, tags, content);
+			return { id, created: true };
+		})();
 	}
 
 	private writeMemoryFact(input: { title: string; content: string; scope: string | null; owner: string | null; summary?: string }): { id: string; merged: boolean } {
@@ -771,13 +833,16 @@ export class KnowledgeContentStore {
 		review_status: string;
 		archived: number;
 		superseded_by: string | null;
+		hit_count: number;
+		last_used_at: number | null;
+		updated_at: number;
 	}> {
-		const map = new Map<string, { confidence: number; review_status: string; archived: number; superseded_by: string | null }>();
+		const map = new Map<string, { confidence: number; review_status: string; archived: number; superseded_by: string | null; hit_count: number; last_used_at: number | null; updated_at: number }>();
 		if (ids.length === 0) return map;
 		const placeholders = ids.map(() => "?").join(",");
 		const rows = this.db
 			.prepare(
-				`SELECT id, confidence, review_status, archived, superseded_by FROM kb_entries WHERE id IN (${placeholders})`,
+				`SELECT id, confidence, review_status, archived, superseded_by, hit_count, last_used_at, updated_at FROM kb_entries WHERE id IN (${placeholders})`,
 			)
 			.all(...ids) as {
 				id: string;
@@ -785,6 +850,9 @@ export class KnowledgeContentStore {
 				review_status: string;
 				archived: number;
 				superseded_by: string | null;
+				hit_count: number;
+				last_used_at: number | null;
+				updated_at: number;
 			}[];
 		for (const r of rows) {
 			map.set(r.id, {
@@ -792,6 +860,9 @@ export class KnowledgeContentStore {
 				review_status: r.review_status,
 				archived: r.archived,
 				superseded_by: r.superseded_by,
+				hit_count: r.hit_count,
+				last_used_at: r.last_used_at,
+				updated_at: r.updated_at,
 			});
 		}
 		return map;
@@ -868,8 +939,71 @@ export class KnowledgeContentStore {
 
 	/** Soft-archive: drop chunks (so retrieval skips it) but keep the entry recoverable. */
 	archiveEntry(id: string): void {
+		const entry = this.db.prepare("SELECT archived FROM kb_entries WHERE id = ?").get(id) as
+			| { archived: number }
+			| undefined;
+		if (!entry || entry.archived) return; // already archived: don't reset its retention clock
 		this.deleteChunks(MANUAL_SOURCE, id);
-		this.db.prepare("UPDATE kb_entries SET archived = 1 WHERE id = ?").run(id);
+		// Stamp updated_at to the archival moment. Recall-decay's hard-delete window
+		// is measured from COALESCE(last_used_at, updated_at), so a zero-recall entry
+		// keeps its full deleteAfterArchivedDays recovery window starting NOW, instead
+		// of being deleted in the same sweep that just archived it (field bug found by
+		// test-recall-decay: a 120-day-old entry was archived then instantly deleted).
+		this.db.prepare("UPDATE kb_entries SET archived = 1, updated_at = ? WHERE id = ?").run(Date.now(), id);
+	}
+
+	/**
+	 * Recall-decay sweep (user ruling 2026-11-24): entries with ZERO recall that
+	 * have stayed cold past `archiveAfterDays` are soft-archived (recoverable);
+	 * already-archived entries untouched for `deleteAfterArchivedDays` are hard
+	 * deleted. Any entry ever recalled (hit_count > 0) is never touched. Pure DB
+	 * work — the pure classification lives in auto-sediment.ts and is
+	 * unit-tested; this mirrors its boundaries in SQL.
+	 */
+	applyRecallDecay(archiveAfterDays: number, deleteAfterArchivedDays: number, now = Date.now()): {
+		archived: string[];
+		deleted: string[];
+	} {
+		const day = 24 * 60 * 60_000;
+		const archiveCutoff = now - archiveAfterDays * day;
+		const deleteCutoff = now - deleteAfterArchivedDays * day;
+		const archived: string[] = [];
+		const deleted: string[] = [];
+		const txn = this.db.transaction(() => {
+			// Only AUTO-MANAGED entries are eligible for recall decay. Manual entries
+			// (origin 'manual', incl. UI-created knowledge) and pending research
+			// (awaits human review) must never be auto-archived/deleted even when
+			// cold. Verbatim sedimentation uses 'sediment'; model memory uses
+			// 'learned'/'derived'.
+			const managedOrigins = [SEDIMENT_ORIGIN, "learned", "derived"];
+			const originIn = managedOrigins.map(() => "origin = ?").join(" OR ");
+			const coldActive = this.db
+				.prepare(
+					`SELECT id FROM kb_entries
+					 WHERE archived = 0 AND COALESCE(hit_count, 0) = 0
+					   AND (${originIn})
+					   AND created_at <= ? AND COALESCE(last_used_at, updated_at) <= ?`,
+				)
+				.all(...managedOrigins, archiveCutoff, archiveCutoff) as { id: string }[];
+			for (const row of coldActive) {
+				this.archiveEntry(row.id);
+				archived.push(row.id);
+			}
+			const coldArchived = this.db
+				.prepare(
+					`SELECT id FROM kb_entries
+					 WHERE archived = 1 AND COALESCE(hit_count, 0) = 0
+					   AND (${originIn})
+					   AND COALESCE(last_used_at, updated_at) <= ?`,
+				)
+				.all(...managedOrigins, deleteCutoff) as { id: string }[];
+			for (const row of coldArchived) {
+				this.deleteEntry(row.id);
+				deleted.push(row.id);
+			}
+		});
+		txn();
+		return { archived, deleted };
 	}
 
 	/** Restore an archived entry: un-archive and rebuild its chunks so retrieval sees it again. */

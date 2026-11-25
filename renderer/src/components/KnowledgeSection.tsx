@@ -58,6 +58,8 @@ export function KnowledgeSection({ kb, suppliers, onUpdate }: Props) {
 	const setEmbedding = (patch: Partial<KbConfig["local"]["embedding"]>) =>
 		setLocal({ embedding: { ...kb.local.embedding, ...patch } });
 	const setLearn = (patch: Partial<KbConfig["learn"]>) => setKb({ learn: { ...kb.learn, ...patch } });
+	const setAutoSediment = (patch: Partial<KbConfig["autoSediment"]>) =>
+		setKb({ autoSediment: { ...kb.autoSediment, ...patch } });
 	const setResearch = (patch: Partial<KbConfig["research"]>) =>
 		setKb({ research: { ...kb.research, ...patch } });
 
@@ -643,6 +645,28 @@ export function KnowledgeSection({ kb, suppliers, onUpdate }: Props) {
 					</div>
 				</Card>
 
+				{/* 对话自动沉淀 + 召回衰减 */}
+				<Card title="对话自动沉淀与召回衰减" desc="每轮群聊/单聊结束后，把对方输入的原文完整存为可检索条目（不经模型提炼或改写）；原文不会自动注入上下文，只在员工主动用知识库查询工具时命中。">
+					<div className="space-y-4">
+						<label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-200 bg-[#f7f8fa] px-4 py-3">
+							<div>
+								<div className="text-sm font-medium text-slate-800">启用对话自动沉淀</div>
+								<div className="mt-0.5 text-xs text-slate-400">每轮结束后把用户输入原文完整保存（群聊→群级，单聊→个人级，控制台→全配置），不做提炼或概括；仅密码/令牌/验证码等凭据会被拦截，其余原文照存、重复自动去重。原文<b>不自动注入上下文</b>，只可通过「知识库查询」工具按需检索，也不会被记忆巩固合并概括。</div>
+							</div>
+							<input type="checkbox" checked={kb.autoSediment.enabled} onChange={(e) => setAutoSediment({ enabled: e.target.checked })} className="h-5 w-5 accent-blue-500" />
+						</label>
+						<div className="grid grid-cols-2 gap-4">
+							<Field label="零召回多少天后归档" hint="自动沉淀/AI 类条目从未被检索命中且超过该天数先软归档，可在下方归档区恢复；被召回过的条目永不自动淘汰，手工条目也不受影响。">
+								<input type="number" min={1} value={kb.autoSediment.archiveAfterDays} onChange={(e) => setAutoSediment({ archiveAfterDays: Number(e.target.value) || 90 })} className={inputCls} />
+							</Field>
+							<Field label="归档后多少天硬删" hint="软归档条目继续零召回超过该天数后彻底删除。">
+								<input type="number" min={1} value={kb.autoSediment.deleteAfterArchivedDays} onChange={(e) => setAutoSediment({ deleteAfterArchivedDays: Number(e.target.value) || 30 })} className={inputCls} />
+							</Field>
+						</div>
+						<p className="text-xs leading-relaxed text-slate-400">排序：被频繁召回、近期使用的条目在同等相关性下权重更高；冷条目不会被隐藏，仅按上面的节奏归档/删除。</p>
+					</div>
+				</Card>
+
 				{/* 自动记忆 */}
 				<Card title="自动记忆" desc="员工对话中自主沉淀可复用知识；周期性用 LLM 整理（去重/合并/归类/泛化归纳），像记忆巩固。">
 					<div className="space-y-4">
@@ -862,6 +886,7 @@ function MemoryScopeBadge({ scope }: { scope: string | null }) {
 function OriginBadge({ origin }: { origin: string }) {
 	const map: Record<string, { label: string; cls: string }> = {
 		manual: { label: "手工", cls: "bg-slate-100 text-slate-500" },
+		sediment: { label: "对话原文", cls: "bg-emerald-50 text-emerald-600" },
 		learned: { label: "AI沉淀", cls: "bg-blue-50 text-blue-600" },
 		derived: { label: "AI归纳", cls: "bg-violet-50 text-violet-600" },
 		research: { label: "AI研究", cls: "bg-cyan-50 text-cyan-600" },

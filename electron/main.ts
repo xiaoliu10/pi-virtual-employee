@@ -2798,10 +2798,28 @@ ${tailForProgress(decision.text)}`;
 	// Periodic knowledge consolidation (auto-learn memory). Re-reads config each tick
 	// so enabling/disabling or changing the interval takes effect without a restart.
 	let consolidateTimer: ReturnType<typeof setInterval> | null = null;
+	let lastRecallDecayAt = 0;
 	const tickConsolidation = () => {
 		try {
 			const status = knowledge.learnStatus();
 			const intervalMs = Math.max(1, status.intervalMinutes) * 60_000;
+
+			// Recall-decay housekeeping (user ruling 2026-11-24): archive zero-recall
+			// cold entries, then hard-delete long-archived cold ones. Independent of
+			// the LLM consolidation gate — it is pure SQL and must still run when
+			// auto-learn/consolidation is off. Throttled to the same tick cadence.
+			const autoSediment = config.all().kb.autoSediment;
+			if (autoSediment?.enabled && Date.now() - lastRecallDecayAt >= intervalMs) {
+				lastRecallDecayAt = Date.now();
+				try {
+					const { archived, deleted } = knowledge.applyRecallDecay();
+					if (archived.length || deleted.length) {
+						console.warn(`[knowledge] recall-decay archived=${archived.length} deleted=${deleted.length}`);
+					}
+				} catch (err) {
+					console.warn("[knowledge] recall-decay sweep failed:", (err as Error).message);
+				}
+			}
 
 			// Periodic memory consolidation (merge / archive / generalize).
 			if (status.learnEnabled && status.consolidateEnabled && Date.now() - status.consolidatedAt >= intervalMs) {
