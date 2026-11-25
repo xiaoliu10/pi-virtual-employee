@@ -97,6 +97,15 @@ export interface PendingChunk {
 
 export const MANUAL_SOURCE = "manual";
 
+/**
+ * Origin marker for verbatim conversation sedimentation (user ruling
+ * 2026-11-24): raw user inputs stored with NO LLM generalization. Distinct from
+ * 'learned' (model-written memory) so the prompt-injection candidate queries can
+ * exclude these rows — they are retrievable via the knowledge tool but never
+ * auto-injected into context — and so memory consolidation never rewrites them.
+ */
+export const SEDIMENT_ORIGIN = "sediment";
+
 /** Stable source key for an imported document (keyed by display name). */
 export function docSource(displayName: string): string {
 	return "doc:" + displayName;
@@ -210,8 +219,10 @@ export class KnowledgeContentStore {
 		const where = [
 			"archived = 0",
 			"(',' || COALESCE(tags, '') || ',') LIKE '%,memory,%'",
+			"COALESCE(origin, '') != ?",
 			"(" + parts.slice(2).join(" OR ") + ")",
 		];
+		params.unshift(SEDIMENT_ORIGIN);
 		params.push(limit);
 		return this.db
 			.prepare(
@@ -450,9 +461,10 @@ export class KnowledgeContentStore {
 				`SELECT * FROM kb_entries
 				 WHERE archived = 0
 				   AND (',' || COALESCE(tags, '') || ',') LIKE '%,memory,%'
+				   AND COALESCE(origin, '') != ?
 				   AND (${parts.join(" OR ")})`,
 			)
-			.all(...params) as KnowledgeEntry[];
+			.all(SEDIMENT_ORIGIN, ...params) as KnowledgeEntry[];
 	}
 
 	/**
@@ -515,9 +527,9 @@ export class KnowledgeContentStore {
 			const duplicate = this.db
 				.prepare(
 					"SELECT id FROM kb_entries WHERE archived = 0 AND (',' || COALESCE(tags,'') || ',') LIKE '%,memory,%' " +
-						"AND content = ? AND COALESCE(memory_scope,'profile') = COALESCE(?,'profile') AND COALESCE(memory_owner,'') = COALESCE(?,'')",
+						"AND origin = ? AND content = ? AND COALESCE(memory_scope,'profile') = COALESCE(?,'profile') AND COALESCE(memory_owner,'') = COALESCE(?,'')",
 				)
-				.get(content, scope, owner) as { id: string } | undefined;
+				.get(SEDIMENT_ORIGIN, content, scope, owner) as { id: string } | undefined;
 			if (duplicate) return { id: duplicate.id, created: false };
 			const id = randomUUID();
 			const now = Date.now();
@@ -526,9 +538,9 @@ export class KnowledgeContentStore {
 			this.db
 				.prepare(
 					"INSERT INTO kb_entries (id,title,tags,content,origin,confidence,review_status,memory_scope,memory_owner,memory_summary,created_at,updated_at) " +
-						"VALUES (?,?,?,?, 'learned', 0.9, 'approved', ?,?,?, ?,?)",
+						"VALUES (?,?,?,?, ?, 0.9, 'approved', ?,?,?, ?,?)",
 				)
-				.run(id, title, tags, content, scope, owner, summary, now, now);
+				.run(id, title, tags, content, SEDIMENT_ORIGIN, scope, owner, summary, now, now);
 			this.replaceEntryChunks(id, MANUAL_SOURCE, title, tags, content);
 			return { id, created: true };
 		})();
@@ -958,13 +970,21 @@ export class KnowledgeContentStore {
 		const archived: string[] = [];
 		const deleted: string[] = [];
 		const txn = this.db.transaction(() => {
+			// Only AUTO-MANAGED entries are eligible for recall decay. Manual entries
+			// (origin 'manual', incl. UI-created knowledge) and pending research
+			// (awaits human review) must never be auto-archived/deleted even when
+			// cold. Verbatim sedimentation uses 'sediment'; model memory uses
+			// 'learned'/'derived'.
+			const managedOrigins = [SEDIMENT_ORIGIN, "learned", "derived"];
+			const originIn = managedOrigins.map(() => "origin = ?").join(" OR ");
 			const coldActive = this.db
 				.prepare(
 					`SELECT id FROM kb_entries
 					 WHERE archived = 0 AND COALESCE(hit_count, 0) = 0
+					   AND (${originIn})
 					   AND created_at <= ? AND COALESCE(last_used_at, updated_at) <= ?`,
 				)
-				.all(archiveCutoff, archiveCutoff) as { id: string }[];
+				.all(...managedOrigins, archiveCutoff, archiveCutoff) as { id: string }[];
 			for (const row of coldActive) {
 				this.archiveEntry(row.id);
 				archived.push(row.id);
@@ -973,9 +993,10 @@ export class KnowledgeContentStore {
 				.prepare(
 					`SELECT id FROM kb_entries
 					 WHERE archived = 1 AND COALESCE(hit_count, 0) = 0
+					   AND (${originIn})
 					   AND COALESCE(last_used_at, updated_at) <= ?`,
 				)
-				.all(deleteCutoff) as { id: string }[];
+				.all(...managedOrigins, deleteCutoff) as { id: string }[];
 			for (const row of coldArchived) {
 				this.deleteEntry(row.id);
 				deleted.push(row.id);

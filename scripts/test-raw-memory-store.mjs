@@ -70,7 +70,7 @@ test("full verbatim content is kept even when the mechanical title is capped", (
 	const row = db.prepare("SELECT * FROM kb_entries WHERE id = ?").get(r.id);
 	assert.equal(row.content, long, "content stored verbatim and untruncated");
 	assert.ok(row.title.length <= 51, "title is the short mechanical handle");
-	assert.equal(row.origin, "learned");
+	assert.equal(row.origin, "sediment", "verbatim input carries its own origin so injection can exclude it");
 	assert.equal(row.tags, ",memory,");
 });
 
