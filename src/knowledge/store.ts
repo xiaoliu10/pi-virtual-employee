@@ -484,6 +484,56 @@ export class KnowledgeContentStore {
 		return this.db.transaction(() => this.writeMemoryFact(input))();
 	}
 
+	/**
+	 * Verbatim conversation sedimentation (user ruling 2026-11-24): persist a
+	 * person's RAW message with no LLM generalization. Distinct from
+	 * saveMemoryFact:
+	 *  - dedupe is on the FULL content within the same scope/owner, not the
+	 *    title — two different long inputs can share a mechanical title prefix
+	 *    and must never overwrite each other;
+	 *  - a duplicate is a no-op that returns the existing id (never an update,
+	 *    so repeating a phrase does not bump version/updated_at);
+	 *  - origin is 'learned' like other auto-written memory, tagged ',memory,'.
+	 * The caller is responsible for the secret gate and suffix stripping.
+	 */
+	saveRawUserMemory(input: {
+		content: string;
+		scope: string | null;
+		owner: string | null;
+		title: string;
+		summary?: string;
+	}): { id: string; created: boolean } {
+		return this.db.transaction(() => {
+			const content = input.content.trim();
+			const title = input.title.trim();
+			if (!title || !content) throw new Error("title and content are required");
+			if (input.scope && !["profile", "person", "conversation"].includes(input.scope)) throw new Error("unknown memory scope");
+			if ((input.scope === "person" || input.scope === "conversation") && !input.owner) throw new Error("memory owner is required");
+			if ((!input.scope || input.scope === "profile") && input.owner) throw new Error("profile memory cannot have an owner");
+			const scope = input.scope ?? null;
+			const owner = input.owner ?? null;
+			const duplicate = this.db
+				.prepare(
+					"SELECT id FROM kb_entries WHERE archived = 0 AND (',' || COALESCE(tags,'') || ',') LIKE '%,memory,%' " +
+						"AND content = ? AND COALESCE(memory_scope,'profile') = COALESCE(?,'profile') AND COALESCE(memory_owner,'') = COALESCE(?,'')",
+				)
+				.get(content, scope, owner) as { id: string } | undefined;
+			if (duplicate) return { id: duplicate.id, created: false };
+			const id = randomUUID();
+			const now = Date.now();
+			const tags = ",memory,";
+			const summary = input.summary?.trim() || null;
+			this.db
+				.prepare(
+					"INSERT INTO kb_entries (id,title,tags,content,origin,confidence,review_status,memory_scope,memory_owner,memory_summary,created_at,updated_at) " +
+						"VALUES (?,?,?,?, 'learned', 0.9, 'approved', ?,?,?, ?,?)",
+				)
+				.run(id, title, tags, content, scope, owner, summary, now, now);
+			this.replaceEntryChunks(id, MANUAL_SOURCE, title, tags, content);
+			return { id, created: true };
+		})();
+	}
+
 	private writeMemoryFact(input: { title: string; content: string; scope: string | null; owner: string | null; summary?: string }): { id: string; merged: boolean } {
 		const title = input.title.trim();
 		const content = input.content.trim();

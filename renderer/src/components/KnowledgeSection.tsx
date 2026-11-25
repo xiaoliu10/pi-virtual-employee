@@ -646,12 +646,12 @@ export function KnowledgeSection({ kb, suppliers, onUpdate }: Props) {
 				</Card>
 
 				{/* 对话自动沉淀 + 召回衰减 */}
-				<Card title="对话自动沉淀与召回衰减" desc="每轮群聊/单聊结束后，旁路抽取对方提供的可长期复用事实并写入对应记忆，不依赖模型主动调用工具；零召回的冷数据自动降级，先归档后硬删。">
+				<Card title="对话自动沉淀与召回衰减" desc="每轮群聊/单聊结束后，把对方输入的原文完整写入对应记忆（不经模型提炼或改写）；零召回的冷数据自动降级，先归档后硬删。">
 					<div className="space-y-4">
 						<label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-200 bg-[#f7f8fa] px-4 py-3">
 							<div>
 								<div className="text-sm font-medium text-slate-800">启用对话自动沉淀</div>
-								<div className="mt-0.5 text-xs text-slate-400">每轮结束后自动抽取长期事实（群聊→群记忆，单聊→个人记忆，控制台→全配置共享）；密码/令牌/验证码等凭据与短效信息会被拦截，不写入。</div>
+								<div className="mt-0.5 text-xs text-slate-400">每轮结束后把用户输入原文完整保存（群聊→群记忆，单聊→个人记忆，控制台→全配置共享），不做提炼或概括；仅密码/令牌/验证码等凭据会被拦截，其余原文照存，重复内容自动去重。</div>
 							</div>
 							<input type="checkbox" checked={kb.autoSediment.enabled} onChange={(e) => setAutoSediment({ enabled: e.target.checked })} className="h-5 w-5 accent-blue-500" />
 						</label>

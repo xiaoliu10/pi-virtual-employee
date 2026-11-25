@@ -144,6 +144,30 @@ export class KnowledgeService {
 	}
 
 	/**
+	 * Verbatim conversation sedimentation: store a person's raw message with no
+	 * LLM generalization, deduping on the FULL content within the same
+	 * scope/owner (a repeat is a no-op, never an overwrite). See
+	 * KnowledgeContentStore.saveRawUserMemory for the exact contract.
+	 */
+	saveRawUserMemory(input: {
+		content: string;
+		scope?: string | null;
+		owner?: string | null;
+		title: string;
+		summary?: string;
+	}): { id: string; created: boolean } {
+		const result = this.store.saveRawUserMemory({
+			content: input.content,
+			scope: input.scope ?? null,
+			owner: input.owner ?? null,
+			title: input.title,
+			summary: input.summary,
+		});
+		void this.maybeAutoIndex();
+		return result;
+	}
+
+	/**
 	 * Compact memory index for prompt injection (one line per entry), scope-filtered.
 	 *
 	 * `query`: the current user message. When present, recall is RELEVANCE

@@ -118,7 +118,7 @@ interface RuntimeOptions {
 	 * never reaches EmployeeEngine.send's legacy tail. Skipped for ephemeral turns
 	 * and suppressed-narration turns by the caller contract below.
 	 */
-	onTurnSettled?(conversationId: string, ctx: SendCtx | undefined, result: SendResult, startedAt: number): void;
+	onTurnSettled?(conversationId: string, ctx: SendCtx | undefined, result: SendResult, startedAt: number, userText: string): void;
 }
 
 /** One durable conversation per submission: queued senders can never overwrite identity. */
@@ -537,7 +537,7 @@ export class DurableRuntime {
 			// the host applies its own error/deterministic/work gating inside.
 			if (!ctx?.ephemeral && !result.narrationSuppressed) {
 				try {
-					this.opts.onTurnSettled?.(id, ctx, result, startedAt);
+					this.opts.onTurnSettled?.(id, ctx, result, startedAt, text);
 				} catch (err) {
 					console.warn("[durable] onTurnSettled hook failed:", err instanceof Error ? err.message : err);
 				}

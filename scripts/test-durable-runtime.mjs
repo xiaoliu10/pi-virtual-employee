@@ -440,7 +440,7 @@ test('narration guard: a NEW turn clears the previous abort marker', async t => 
 // durableRuntime.send and never reaches EmployeeEngine.send's legacy tail, so
 // auto-sedimentation depends on THIS callback firing after the answer is
 // projected, with the turn's own actor/result/start time.
-test('onTurnSettled fires after projection with id, actor, result and a finite startedAt', async t => {
+test('onTurnSettled fires after projection with id, actor, result, startedAt and the raw user text', async t => {
 	const history = makeHistory(t);
 	const faux = fauxProvider();
 	const sessions = new Map();
@@ -455,13 +455,14 @@ test('onTurnSettled fires after projection with id, actor, result and a finite s
 		stream: (id, opts, messages) => faux.provider.streamSimple(faux.provider.getModels()[0], { messages }, opts),
 		withActor: async (id, ctx, text, run) => run(),
 		onRecovered: async () => {},
-		onTurnSettled: (conversationId, settledCtx, result, startedAt) => {
-			settled.push({ conversationId, actor: settledCtx?.actor, result, startedAt });
+		onTurnSettled: (conversationId, settledCtx, result, startedAt, userText) => {
+			settled.push({ conversationId, actor: settledCtx?.actor, result, startedAt, userText });
 		},
 	});
 	try {
 		const actor = { senderId: 'person-settle', channel: 'dingtalk', chatType: 'single' };
-		const sendResult = await runtime.send(session('dt:settle-1'), '请记住一个长期事实', { actor });
+		const userText = '请记住：对账差异以财务确认口径为准。';
+		const sendResult = await runtime.send(session('dt:settle-1'), userText, { actor });
 		assert.equal(settled.length, 1, 'the hook fires exactly once per settled turn');
 		const evt = settled[0];
 		assert.equal(evt.conversationId, 'dt:settle-1');
@@ -469,6 +470,7 @@ test('onTurnSettled fires after projection with id, actor, result and a finite s
 		assert.equal(evt.result.reply, sendResult.reply);
 		assert.equal(evt.result.error, undefined);
 		assert.ok(Number.isFinite(evt.startedAt) && evt.startedAt > 0, 'a real turn start timestamp is passed');
+		assert.equal(evt.userText, userText, 'the verbatim inbound text is passed for no-LLM sedimentation');
 		// The answer is already projected when the hook fires — the sediment job
 		// reads this exact history snapshot.
 		assert.deepEqual(history.listMessages('dt:settle-1').map(m => m.role), ['user', 'assistant']);

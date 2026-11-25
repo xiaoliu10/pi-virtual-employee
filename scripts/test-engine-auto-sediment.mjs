@@ -1,15 +1,13 @@
 /**
- * Engine post-turn auto-sedimentation wiring (2026-11-24).
+ * Engine post-turn VERBATIM sedimentation wiring (2026-11-24).
  *
- * Real EmployeeEngine + the same scripted Agent double as test-engine-retry.mjs.
- * The injected streamFn serves TWO kinds of calls:
- *  - the main turn returns a normal assistant reply;
- *  - the sediment side call (recognizable by its extraction prompt) returns a
- *    JSON facts payload.
- * These assertions pin the behaviour the pure-logic tests cannot: the side
- * call actually fires after a delivered turn, lands in the correct memory
- * scope (group→conversation, 1:1→person), is suppressed by the config switch
- * and by ephemeral turns, and never blocks the delivered reply.
+ * The feature stores the person's raw input with no LLM. These tests use the
+ * real EmployeeEngine + the same scripted Agent double as test-engine-retry.mjs
+ * and a KnowledgeService stub that records saveRawUserMemory calls. They pin:
+ *  - the FULL user text is stored verbatim (no truncation/generalization);
+ *  - scope downgrade rules (group viewer→person, operator→conversation, 1:1→person);
+ *  - the secret red line, the config switch, ephemeral and sched/work exclusion;
+ *  - the per-conversation serial chain never drops a turn nor misattributes owner.
  */
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
@@ -86,8 +84,7 @@ await build({
 });
 const { EmployeeEngine, ConfigStore, HistoryStore, FileCredentialStore } = await import(pathToFileURL(bundle).href);
 
-const SEDIMENT_MARKER = "请抽取可长期复用的事实";
-function makeEngine(t, { factsJson, autoSedimentEnabled = true } = {}) {
+function makeEngine(t, { autoSedimentEnabled = true, saveImpl } = {}) {
 	const db = new DatabaseSync(":memory:");
 	db.exec("CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
 	db.exec("CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, model_supplier_id TEXT, model_model_id TEXT, origin TEXT NOT NULL DEFAULT 'console');");
@@ -100,20 +97,18 @@ function makeEngine(t, { factsJson, autoSedimentEnabled = true } = {}) {
 	const knowledgeStub = {
 		listMemoryIndex: () => [],
 		listScopedMemoryIndex: () => [],
-		peekMemoryTitles: () => [],
-		saveMemory: (input) => { saved.push(input); return { id: `m${saved.length}`, merged: false }; },
+		// Capability gate checks for this exact method; the engine now writes raw
+		// user input through it instead of LLM-extracted facts.
+		saveRawUserMemory: (input) => {
+			saved.push(input);
+			return saveImpl ? saveImpl(input) : { id: `m${saved.length}`, created: true };
+		},
 	};
 	const stub = {};
-	const streamFn = async (_model, context) => {
-		const text = JSON.stringify(context ?? []);
-		const payload = text.includes(SEDIMENT_MARKER)
-			? (factsJson ?? '{"facts":[]}')
-			: "好的，已处理。";
-		return {
-			async *[Symbol.asyncIterator]() {},
-			result: async () => ({ role: "assistant", content: [{ type: "text", text: payload }], stopReason: "stop" }),
-		};
-	};
+	const streamFn = async () => ({
+		async *[Symbol.asyncIterator]() {},
+		result: async () => ({ role: "assistant", content: [{ type: "text", text: "好的，已处理。" }], stopReason: "stop" }),
+	});
 	const engine = new EmployeeEngine(config, history, knowledgeStub, stub, stub, stub, stub, stub, stub, {
 		builtinSkillsDir: dir,
 		userSkillsDir: dir,
@@ -131,72 +126,71 @@ function makeEngine(t, { factsJson, autoSedimentEnabled = true } = {}) {
 
 const settle = () => new Promise((r) => setTimeout(r, 30));
 
-test("a group-chat viewer is downgraded to person scope (never widens to group memory)", async (t) => {
-	const { engine, saved } = makeEngine(t, {
-		factsJson: '{"facts":[{"title":"报销流程","content":"差旅报销先在 OA 提交申请单，再贴发票。"}]}',
-	});
-	const cid = "dt:group-1";
-	const agent = engine.getOrCreateSession(cid);
-	const result = await engine.send(agent, "记住：差旅报销先在 OA 提交申请单，再贴发票。", {
-		actor: { senderId: "staff-1", channel: "dingtalk", chatType: "group" },
-	});
-	assert.equal(result.error, undefined, "the reply is delivered");
+test("a 1:1 turn stores the FULL user text verbatim in person scope", async (t) => {
+	const { engine, saved } = makeEngine(t);
+	const longText = `这是用户完整输入的一段较长说明：${"对账口径以财务确认为准。".repeat(20)}`;
+	const agent = engine.getOrCreateSession("dt:single-1");
+	await engine.send(agent, longText, { actor: { senderId: "staff-2", channel: "dingtalk", chatType: "single" } });
 	await settle();
-	assert.equal(saved.length, 1, "the side call still wrote the fact, just not to group memory");
-	assert.equal(saved[0].scope, "person", "default viewer cannot write conversation-scoped memory");
-	assert.ok(saved[0].owner?.startsWith("person:dingtalk:staff-1"), "owner binds to the verified sender");
+	assert.equal(saved.length, 1);
+	assert.equal(saved[0].content, longText, "the raw content is stored untruncated and ungeneralized");
+	assert.equal(saved[0].scope, "person");
+	assert.ok(saved[0].owner?.startsWith("person:dingtalk:staff-2"));
+	assert.ok(saved[0].title.length <= 51, "only the title is capped, never the content");
 });
 
-test("a group-chat operator sediments into conversation-scoped memory", async (t) => {
-	const { engine, config, saved } = makeEngine(t, {
-		factsJson: '{"facts":[{"title":"群内值班规则","content":"值班期间异常要在群里同步处理进度。"}]}',
+test("a group-chat viewer is downgraded to person scope (never widens to group memory)", async (t) => {
+	const { engine, saved } = makeEngine(t);
+	const agent = engine.getOrCreateSession("dt:group-1");
+	await engine.send(agent, "差旅报销先在 OA 提交申请单，再贴发票。", {
+		actor: { senderId: "staff-1", channel: "dingtalk", chatType: "group" },
 	});
-	config.update({
-		security: { people: [{ staffId: "staff-9", name: "值班长", role: "operator" }] },
-	});
-	const cid = "dt:group-2";
-	const agent = engine.getOrCreateSession(cid);
-	await engine.send(agent, "值班期间异常要在群里同步。", {
+	await settle();
+	assert.equal(saved.length, 1);
+	assert.equal(saved[0].content, "差旅报销先在 OA 提交申请单，再贴发票。");
+	assert.equal(saved[0].scope, "person", "default viewer cannot write conversation-scoped memory");
+	assert.ok(saved[0].owner?.startsWith("person:dingtalk:staff-1"));
+});
+
+test("a group-chat operator stores verbatim input in conversation scope", async (t) => {
+	const { engine, config, saved } = makeEngine(t);
+	config.update({ security: { people: [{ staffId: "staff-9", name: "值班长", role: "operator" }] } });
+	const agent = engine.getOrCreateSession("dt:group-2");
+	await engine.send(agent, "值班期间异常要在群里同步处理进度。", {
 		actor: { senderId: "staff-9", channel: "dingtalk", chatType: "group" },
 	});
 	await settle();
 	assert.equal(saved.length, 1);
-	assert.equal(saved[0].scope, "conversation", "operator+ may write group memory");
-	assert.ok(saved[0].owner?.startsWith("conversation:dt:group-2"), "owner binds to the verified conversation");
+	assert.equal(saved[0].scope, "conversation");
+	assert.equal(saved[0].content, "值班期间异常要在群里同步处理进度。");
+	assert.ok(saved[0].owner?.startsWith("conversation:dt:group-2"));
 });
 
-test("a 1:1 turn sediments into person-scoped memory", async (t) => {
-	const { engine, saved } = makeEngine(t, {
-		factsJson: '{"facts":[{"title":"汇报偏好","content":"周报用项目符号、不要长段落。"}]}',
-	});
-	const cid = "dt:single-1";
-	const agent = engine.getOrCreateSession(cid);
-	await engine.send(agent, "我喜欢周报用项目符号。", {
-		actor: { senderId: "staff-2", channel: "dingtalk", chatType: "single" },
-	});
-	await settle();
-	assert.equal(saved.length, 1);
-	assert.equal(saved[0].scope, "person");
-	assert.ok(saved[0].owner?.startsWith("person:dingtalk:staff-2"));
-});
-
-test("a credential-bearing fact is rejected by the admission gate (nothing written)", async (t) => {
-	const { engine, saved } = makeEngine(t, {
-		factsJson: '{"facts":[{"title":"后台口令","content":"后台登录密码是 hunter2。"}]}',
-	});
+test("a credential-bearing user message is refused (nothing stored)", async (t) => {
+	const { engine, saved } = makeEngine(t);
 	const agent = engine.getOrCreateSession("dt:single-2");
 	await engine.send(agent, "后台密码是 hunter2", {
 		actor: { senderId: "staff-3", channel: "dingtalk", chatType: "single" },
 	});
 	await settle();
-	assert.deepEqual(saved, [], "secrets must never reach saveMemory");
+	assert.deepEqual(saved, [], "secrets must never reach the KB even in verbatim mode");
 });
 
-test("disabling autoSediment suppresses the side write entirely", async (t) => {
-	const { engine, saved } = makeEngine(t, {
-		autoSedimentEnabled: false,
-		factsJson: '{"facts":[{"title":"X","content":"一条长期事实。"}]}',
+test("engine-appended image suffix is stripped but the typed text is kept", async (t) => {
+	const { engine, saved } = makeEngine(t);
+	const agent = engine.getOrCreateSession("dt:single-img");
+	// The engine persists image notes as a suffix; sedimentation must store only
+	// what the person typed, not the synthetic note.
+	await engine.send(agent, "记住这个口径\n[附带 2 张图片]", {
+		actor: { senderId: "staff-5", channel: "dingtalk", chatType: "single" },
 	});
+	await settle();
+	assert.equal(saved.length, 1);
+	assert.equal(saved[0].content, "记住这个口径", "the image note is a system suffix, not user text");
+});
+
+test("disabling autoSediment suppresses the write entirely", async (t) => {
+	const { engine, saved } = makeEngine(t, { autoSedimentEnabled: false });
 	const agent = engine.getOrCreateSession("dt:single-3");
 	const result = await engine.send(agent, "说个事", {
 		actor: { senderId: "staff-4", channel: "dingtalk", chatType: "single" },
@@ -207,9 +201,7 @@ test("disabling autoSediment suppresses the side write entirely", async (t) => {
 });
 
 test("an ephemeral (eval) turn does not sediment", async (t) => {
-	const { engine, saved } = makeEngine(t, {
-		factsJson: '{"facts":[{"title":"X","content":"一条长期事实。"}]}',
-	});
+	const { engine, saved } = makeEngine(t);
 	const agent = engine.getOrCreateSession("eval:probe-1");
 	await engine.send(agent, "评测输入", { ephemeral: true });
 	await settle();
@@ -218,102 +210,42 @@ test("an ephemeral (eval) turn does not sediment", async (t) => {
 
 test("unattended sched:/work: turns never trigger sedimentation", async (t) => {
 	for (const cid of ["sched:task-9@1700", "work:item-3"]) {
-		const { engine, saved } = makeEngine(t, {
-			factsJson: '{"facts":[{"title":"执行过程事实","content":"任务跑出来的一条过程信息。"}]}',
-		});
+		const { engine, saved } = makeEngine(t);
 		const agent = engine.getOrCreateSession(cid);
-		const result = await engine.send(agent, "请按目标推进工作。", {
-			// sched/work actors carry the creator identity, but the run is unattended.
+		await engine.send(agent, "请按目标推进工作。", {
 			actor: { senderId: "staff-sched", channel: "scheduler", chatType: "single" },
 		});
-		assert.equal(result.error, undefined);
 		await settle();
 		assert.deepEqual(saved, [], `${cid} is unattended execution, not a person teaching in chat`);
 	}
 });
 
-// Regression for the serialization redesign: when a sedimentation job is still
-// running, a second turn finishing in the SAME conversation must be QUEUED (not
-// dropped) and processed with its OWN actor, so two different group senders can
-// never have their facts written under each other's identity.
-test("back-to-back turns while a job runs are queued and keep each turn's actor", async (t) => {
-	const db = new DatabaseSync(":memory:");
-	db.exec("CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
-	db.exec("CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, model_supplier_id TEXT, model_model_id TEXT, origin TEXT NOT NULL DEFAULT 'console');");
-	db.exec("CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, created_at INTEGER NOT NULL);");
-	db.exec("CREATE TABLE IF NOT EXISTS conversation_members (conversation_id TEXT NOT NULL, staff_id TEXT NOT NULL, name TEXT, first_seen_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, message_count INTEGER NOT NULL, PRIMARY KEY (conversation_id, staff_id));");
-	t.after(() => db.close());
-	const config = new ConfigStore(db);
-	const history = new HistoryStore(db);
-	const saved = [];
-	const knowledgeStub = {
-		listMemoryIndex: () => [],
-		listScopedMemoryIndex: () => [],
-		peekMemoryTitles: () => [],
-		saveMemory: (input) => { saved.push(input); return { id: `m${saved.length}`, merged: false }; },
-	};
-	const stub = {};
-
-	// Gate the FIRST sediment side call so it stays in-flight while turn 2 ends.
+test("back-to-back turns while a job runs are queued and keep each turn's own text and owner", async (t) => {
+	// Hold the FIRST write open so the second turn's job must queue behind it.
 	let releaseFirst;
-	const firstSedimentGate = new Promise((res) => { releaseFirst = res; });
-	let sedimentCalls = 0;
-	const streamFn = async (_model, context) => {
-		const text = JSON.stringify(context ?? []);
-		const isSediment = text.includes(SEDIMENT_MARKER);
-		let payload;
-		if (isSediment) {
-			sedimentCalls += 1;
-			if (sedimentCalls === 1) await firstSedimentGate; // hold turn-1 job open
-			const fact = sedimentCalls === 1
-				? { title: "甲的规则", content: "甲要求日报每天早上九点发。" }
-				: { title: "乙的规则", content: "乙要求周报用表格不要段落。" };
-			payload = JSON.stringify({ facts: [fact] });
-		} else {
-			payload = "好的。";
-		}
-		return {
-			async *[Symbol.asyncIterator]() {},
-			result: async () => ({ role: "assistant", content: [{ type: "text", text: payload }], stopReason: "stop" }),
-		};
-	};
-	const engine = new EmployeeEngine(config, history, knowledgeStub, stub, stub, stub, stub, stub, stub, {
-		builtinSkillsDir: dir,
-		userSkillsDir: dir,
-	}, { credentialStore: new FileCredentialStore({ authPath: join(dir, `auth-${Math.random().toString(36).slice(2)}.json`) }), streamFn });
-	config.update({
-		model: {
-			suppliers: [{ id: "s", name: "S", enabled: true, apiType: "openai-completions", baseUrl: "https://x.invalid", apiKey: "k", models: ["m"] }],
-			defaultSupplierId: "s",
-			defaultModelId: "m",
+	const gate = new Promise((res) => { releaseFirst = res; });
+	let writes = 0;
+	const { engine, saved } = makeEngine(t, {
+		saveImpl: () => {
+			writes += 1;
+			if (writes === 1) return gate.then(() => ({ id: "m1", created: true }));
+			return { id: `m${writes}`, created: true };
 		},
-		kb: { autoSediment: { enabled: true, archiveAfterDays: 90, deleteAfterArchivedDays: 30 } },
 	});
-
 	const cid = "dt:group-busy";
 	const agent = engine.getOrCreateSession(cid);
-	// Turn 1 (sender 甲): its sediment job blocks on the gate.
 	await engine.send(agent, "甲：日报每天早上九点发。", {
 		actor: { senderId: "staff-jia", channel: "dingtalk", chatType: "group" },
 	});
-	// Turn 2 (sender 乙) finishes WHILE turn-1's job is still in-flight. It must
-	// queue, not be dropped, and keep 乙's identity.
 	await engine.send(agent, "乙：周报用表格不要段落。", {
 		actor: { senderId: "staff-yi", channel: "dingtalk", chatType: "group" },
 	});
-	// Before releasing the gate only turn-1's side call has run; nothing saved yet.
-	assert.equal(sedimentCalls, 1, "the second job is queued behind the running one, not overlapping");
-	assert.deepEqual(saved, []);
+	assert.equal(writes, 1, "the second write is queued, never overlapping");
 	releaseFirst();
-	// Drain the chain (two jobs, the second resolves after the first).
 	for (let i = 0; i < 50 && saved.length < 2; i += 1) await settle();
-	assert.equal(saved.length, 2, "neither turn's facts were lost");
-	assert.equal(saved[0].title, "甲的规则");
-	assert.equal(saved[1].title, "乙的规则");
-	// Both are viewer group senders → downgraded to person scope, each with its
-	// OWN verified owner. The queue must not misattribute 乙's fact to 甲.
-	assert.equal(saved[0].scope, "person");
-	assert.equal(saved[1].scope, "person");
-	assert.ok(saved[0].owner?.endsWith("staff-jia"), `got ${saved[0].owner}`);
-	assert.ok(saved[1].owner?.endsWith("staff-yi"), `got ${saved[1].owner}`);
+	assert.equal(saved.length, 2, "neither turn is dropped");
+	assert.equal(saved[0].content, "甲：日报每天早上九点发。");
+	assert.equal(saved[1].content, "乙：周报用表格不要段落。");
+	assert.ok(saved[0].owner?.endsWith("staff-jia"));
+	assert.ok(saved[1].owner?.endsWith("staff-yi"), "each verbatim message stays bound to its own sender");
 });

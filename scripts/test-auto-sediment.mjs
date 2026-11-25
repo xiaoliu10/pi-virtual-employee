@@ -1,9 +1,9 @@
 /**
- * Auto-sedimentation pure logic (2026-11-24): reply parsing, deterministic
- * admission gate (secrets / short-lived / dedupe) and recall-decay
- * classification. No DB, no clock side effects — every boundary is pinned here
- * so a later tweak cannot silently start persisting credentials or deleting
- * recalled facts. Run with `node --test scripts/test-auto-sediment.mjs`.
+ * Verbatim auto-sedimentation pure logic (2026-11-24). The feature stores what a
+ * person said VERBATIM (no LLM), so these tests pin the mechanical pieces:
+ * engine-suffix stripping, mechanical title building, an admission gate whose
+ * ONLY refusals are empty/secret, and the unchanged recall-decay classification.
+ * Run with `node --test scripts/test-auto-sediment.mjs`.
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -28,94 +28,64 @@ await build({
 	packages: "external",
 });
 const {
-	parseSedimentReply,
-	admitSedimentedFacts,
+	stripSystemSuffixes,
+	buildRawMemoryTitle,
+	admitRawUserInput,
 	classifyRecallDecay,
 	DEFAULT_RECALL_DECAY,
+	RAW_TITLE_CHAR_CAP,
 } = await import(pathToFileURL(bundle).href);
 test.after(() => rm(dir, { recursive: true, force: true }));
 
 const DAY = 24 * 60 * 60 * 1000;
 const now = Date.parse("2026-11-24T12:00:00.000Z");
 
-// --- parseSedimentReply -----------------------------------------------------
+// --- stripSystemSuffixes ----------------------------------------------------
 
-test("parseSedimentReply reads a plain JSON object", () => {
-	const facts = parseSedimentReply('{"facts":[{"title":"T1","content":"C1"},{"title":"T2","content":"C2"}]}');
-	assert.deepEqual(facts, [
-		{ title: "T1", content: "C1" },
-		{ title: "T2", content: "C2" },
-	]);
+test("stripSystemSuffixes removes engine-appended image and mid-turn notes", () => {
+	assert.equal(stripSystemSuffixes("帮我查一下流水\n[附带 3 张图片]"), "帮我查一下流水");
+	assert.equal(stripSystemSuffixes("继续处理\n[已接收中途指令（来自群聊），待任务步骤边界处理]"), "继续处理");
+	assert.equal(stripSystemSuffixes("  普通消息，没有后缀  "), "普通消息，没有后缀");
 });
 
-test("parseSedimentReply tolerates fenced code and surrounding prose", () => {
-	const reply = "好的，结果如下：\n```json\n{\"facts\":[{\"title\":\"T\",\"content\":\"C\"}]}\n```\n以上。";
-	assert.deepEqual(parseSedimentReply(reply), [{ title: "T", content: "C" }]);
+test("stripSystemSuffixes keeps bracketed text the user actually typed", () => {
+	// Only the exact engine suffixes are stripped; a user's own brackets survive.
+	assert.equal(stripSystemSuffixes("注意【附带说明】这是我自己写的"), "注意【附带说明】这是我自己写的");
 });
 
-test("parseSedimentReply returns [] for empty / malformed payloads", () => {
-	assert.deepEqual(parseSedimentReply(""), []);
-	assert.deepEqual(parseSedimentReply("   "), []);
-	assert.deepEqual(parseSedimentReply("not json at all"), []);
-	assert.deepEqual(parseSedimentReply('{"facts": []}'), []);
-	assert.deepEqual(parseSedimentReply('{"wrong": 1}'), []);
+// --- buildRawMemoryTitle ----------------------------------------------------
+
+test("buildRawMemoryTitle uses the user's own words, not a summary", () => {
+	assert.equal(buildRawMemoryTitle("差旅报销先在 OA 提交申请单"), "差旅报销先在 OA 提交申请单");
+	const longText = "这是一条非常非常长的用户输入".repeat(20);
+	const title = buildRawMemoryTitle(longText);
+	assert.ok(title.endsWith("…"), "an over-cap title is truncated with an ellipsis");
+	assert.equal(title.length, RAW_TITLE_CHAR_CAP + 1);
+	assert.ok(longText.startsWith(title.slice(0, RAW_TITLE_CHAR_CAP)), "title is a pure prefix of the raw text");
 });
 
-test("parseSedimentReply drops items missing title or content and trims", () => {
-	const reply = '{"facts":[{"title":"  T  ","content":" C "},{"title":"only-title"},{"content":"only-content"},{"title":"","content":""}]}';
-	assert.deepEqual(parseSedimentReply(reply), [{ title: "T", content: "C" }]);
+test("buildRawMemoryTitle collapses whitespace and newlines", () => {
+	assert.equal(buildRawMemoryTitle("第一行\n第二行\t  第三行"), "第一行 第二行 第三行");
 });
 
-// --- admitSedimentedFacts ---------------------------------------------------
+// --- admitRawUserInput ------------------------------------------------------
 
-test("admitSedimentedFacts passes durable, novel, clean facts", () => {
-	const { admitted, rejected } = admitSedimentedFacts(
-		[{ title: "报销流程", content: "差旅报销需要先在 OA 提交申请单，再贴发票。" }],
-		new Set(),
-		now,
-	);
-	assert.equal(admitted.length, 1);
-	assert.equal(rejected.length, 0);
+test("admitRawUserInput passes ordinary durable and short-lived text alike", () => {
+	// No value/short-lived filtering anymore — the user asked for full capture.
+	const durable = admitRawUserInput("差旅报销先在 OA 提交申请单，再贴发票。");
+	assert.deepEqual(durable, { content: "差旅报销先在 OA 提交申请单，再贴发票。" });
+	const shortLived = admitRawUserInput("明天下午三点开会评审这个方案。");
+	assert.equal(shortLived.reason, undefined, "short-lived text is still stored verbatim");
+	assert.equal(shortLived.content, "明天下午三点开会评审这个方案。");
 });
 
-test("admitSedimentedFacts rejects credentials before any write", () => {
-	const { admitted, rejected } = admitSedimentedFacts(
-		[
-			{ title: "后台密码", content: "后台登录密码是 hunter2，注意保管。" },
-			{ title: "接口密钥", content: "调用头里带 sk-ABCDEFGH12345678 即可。" },
-		],
-		new Set(),
-		now,
-	);
-	assert.equal(admitted.length, 0);
-	assert.deepEqual(rejected.map((r) => r.reason), ["secret", "secret"]);
+test("admitRawUserInput rejects only empty input and credentials", () => {
+	assert.equal(admitRawUserInput("   ").reason, "empty");
+	assert.equal(admitRawUserInput("后台登录密码是 hunter2，注意保管。").reason, "secret");
+	assert.equal(admitRawUserInput("调用头里带 sk-ABCDEFGH12345678 即可。").reason, "secret");
 });
 
-test("admitSedimentedFacts rejects short-lived relative-date facts", () => {
-	const { admitted, rejected } = admitSedimentedFacts(
-		[{ title: "临时安排", content: "明天下午三点开会评审这个方案。" }],
-		new Set(),
-		now,
-	);
-	assert.equal(admitted.length, 0);
-	assert.equal(rejected[0].reason, "short_lived");
-});
-
-test("admitSedimentedFacts rejects exact-title duplicates", () => {
-	const existing = new Set(["报销流程"]);
-	const { admitted, rejected } = admitSedimentedFacts(
-		[
-			{ title: "报销流程", content: "另一条同标题事实。" },
-			{ title: "全新事实", content: "一条没有出现过的长期事实。" },
-		],
-		existing,
-		now,
-	);
-	assert.deepEqual(admitted.map((f) => f.title), ["全新事实"]);
-	assert.equal(rejected[0].reason, "duplicate");
-});
-
-// --- classifyRecallDecay ----------------------------------------------------
+// --- classifyRecallDecay (unchanged lifecycle policy) ----------------------
 
 function entry(over = {}) {
 	return {
@@ -137,43 +107,27 @@ test("classifyRecallDecay never touches a recalled entry, however old", () => {
 });
 
 test("classifyRecallDecay keeps a fresh zero-recall entry", () => {
-	const fresh = entry({ createdAt: now - 10 * DAY, updatedAt: now - 10 * DAY });
-	assert.equal(classifyRecallDecay(fresh, DEFAULT_RECALL_DECAY, now), "keep");
+	assert.equal(classifyRecallDecay(entry({ createdAt: now - 10 * DAY, updatedAt: now - 10 * DAY }), DEFAULT_RECALL_DECAY, now), "keep");
 });
 
 test("classifyRecallDecay archives a cold entry past both time gates", () => {
-	const cold = entry({ createdAt: now - 120 * DAY, updatedAt: now - 120 * DAY });
-	assert.equal(classifyRecallDecay(cold, DEFAULT_RECALL_DECAY, now), "archive");
+	assert.equal(classifyRecallDecay(entry({ createdAt: now - 120 * DAY, updatedAt: now - 120 * DAY }), DEFAULT_RECALL_DECAY, now), "archive");
 });
 
 test("classifyRecallDecay keeps a cold-created but recently touched entry", () => {
-	// Old created_at, but updated recently (e.g. merged/refined) — the
-	// touch-based gate must prevent archiving purely on age.
 	const touched = entry({ createdAt: now - 120 * DAY, updatedAt: now - 5 * DAY, lastUsedAt: now - 5 * DAY });
 	assert.equal(classifyRecallDecay(touched, DEFAULT_RECALL_DECAY, now), "keep");
 });
 
 test("classifyRecallDecay hard-deletes only an archived entry past the delete window", () => {
-	const archivedDue = entry({
-		archived: 1,
-		createdAt: now - 200 * DAY,
-		updatedAt: now - 60 * DAY,
-		lastUsedAt: now - 60 * DAY,
-	});
-	assert.equal(classifyRecallDecay(archivedDue, DEFAULT_RECALL_DECAY, now), "delete");
-	const archivedRecent = entry({
-		archived: 1,
-		createdAt: now - 100 * DAY,
-		updatedAt: now - 10 * DAY,
-		lastUsedAt: now - 10 * DAY,
-	});
-	assert.equal(classifyRecallDecay(archivedRecent, DEFAULT_RECALL_DECAY, now), "keep");
+	const due = entry({ archived: 1, createdAt: now - 200 * DAY, updatedAt: now - 60 * DAY, lastUsedAt: now - 60 * DAY });
+	assert.equal(classifyRecallDecay(due, DEFAULT_RECALL_DECAY, now), "delete");
+	const recent = entry({ archived: 1, createdAt: now - 100 * DAY, updatedAt: now - 10 * DAY, lastUsedAt: now - 10 * DAY });
+	assert.equal(classifyRecallDecay(recent, DEFAULT_RECALL_DECAY, now), "keep");
 });
 
 test("classifyRecallDecay honours a custom window", () => {
 	const cfg = { archiveAfterDays: 30, deleteAfterArchivedDays: 7 };
-	const cold = entry({ createdAt: now - 31 * DAY, updatedAt: now - 31 * DAY });
-	assert.equal(classifyRecallDecay(cold, cfg, now), "archive");
-	const stillWarm = entry({ createdAt: now - 20 * DAY, updatedAt: now - 20 * DAY });
-	assert.equal(classifyRecallDecay(stillWarm, cfg, now), "keep");
+	assert.equal(classifyRecallDecay(entry({ createdAt: now - 31 * DAY, updatedAt: now - 31 * DAY }), cfg, now), "archive");
+	assert.equal(classifyRecallDecay(entry({ createdAt: now - 20 * DAY, updatedAt: now - 20 * DAY }), cfg, now), "keep");
 });

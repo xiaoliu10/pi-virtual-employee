@@ -91,12 +91,7 @@ import type { PromptLab } from "../db/prompt-lab.js";
 import type { InboundActor } from "../im/types.js";
 import type { KnowledgeService } from "../knowledge/knowledge-service.js";
 import { deriveMemoryContext, ownerForScope, type MemoryScope } from "../knowledge/memory-scope.js";
-import {
-	admitSedimentedFacts,
-	buildSedimentPrompt,
-	parseSedimentReply,
-	SEDIMENT_SYSTEM,
-} from "../knowledge/auto-sediment.js";
+import { admitRawUserInput, buildRawMemoryTitle } from "../knowledge/auto-sediment.js";
 import type { BrowserService } from "../browser/browser-service.js";
 import type { ComputerService } from "../computer/computer-service.js";
 import type { SchedulerService } from "../scheduler/scheduler-service.js";
@@ -1011,13 +1006,13 @@ export class EmployeeEngine implements EmployeeRuntime {
 			// default kernel gets the same auto-memory behaviour. The hook reuses the
 			// exact gating (error/deterministic/work, config, capability) and the same
 			// per-conversation serialization chain as the legacy path.
-			onTurnSettled: (id, settledCtx, result, startedAt) =>
+			onTurnSettled: (id, settledCtx, result, _startedAt, userText) =>
 				this.autoSedimentTurn({
 					conversationId: id,
-					startedAt,
 					actor: settledCtx?.actor,
 					hardError: result.error,
 					deterministic: result.deterministic ?? false,
+					userText,
 				}),
 		});
 		return this.durableRuntime;
@@ -1775,19 +1770,26 @@ export class EmployeeEngine implements EmployeeRuntime {
 	 *  - reuses the scoped-memory trust boundary: group→conversation (operator+),
 	 *    1:1→person, console→profile; never widens an owner.
 	 */
+	/**
+	 * Post-turn auto-sedimentation (user ruling 2026-11-24): persist what a
+	 * PERSON said in chat VERBATIM. No LLM, no generalization, no value/short-
+	 * lived judgement — the raw user text is stored as scoped memory; the only
+	 * refusal is the project-wide secret red line. Fire-and-forget and fully
+	 * best-effort, reusing the scoped-memory trust boundary (group→conversation
+	 * for operator+, 1:1→person, console→profile; never widens an owner).
+	 */
 	private autoSedimentTurn(input: {
 		conversationId: string;
-		startedAt: number;
 		actor?: InboundActor;
 		hardError?: string;
 		deterministic: boolean;
+		userText: string;
 	}): void {
-		const { conversationId, startedAt, actor } = input;
+		const { conversationId, userText, actor } = input;
 		// Only real conversations (IM group/1:1, widget, ACP, console) sediment.
-		// A failed / canned turn carries no trustworthy new fact. work: autonomous
+		// A failed / canned turn carries no trustworthy new input. work: autonomous
 		// items already sediment via the [[REMEMBER:]] work-turn path; sched: timed
-		// tasks are unattended machine executions, not a person teaching in chat,
-		// and high-frequency autonomous runs would otherwise queue side LLM calls.
+		// tasks are unattended machine executions, not a person teaching in chat.
 		if (
 			input.hardError ||
 			input.deterministic ||
@@ -1802,42 +1804,22 @@ export class EmployeeEngine implements EmployeeRuntime {
 		}
 		if (cfg?.enabled === false) return;
 		// Capability gate: a host without a full KnowledgeService (headless test
-		// doubles, degraded wiring) cannot persist memory. Bail BEFORE issuing the
-		// side LLM call — otherwise the extraction request would still consume the
-		// model stream once and then fail at the write, polluting main-turn call
-		// counts and budget for an outcome that can never be saved.
-		const kb = this.knowledge as unknown as {
-			saveMemory?: unknown;
-			peekMemoryTitles?: unknown;
-		};
-		if (typeof kb.saveMemory !== "function" || typeof kb.peekMemoryTitles !== "function") return;
+		// doubles, degraded wiring) cannot persist memory. Bail before queueing.
+		const kb = this.knowledge as unknown as { saveRawUserMemory?: unknown };
+		if (typeof kb.saveRawUserMemory !== "function") return;
+		// Snapshot THIS turn's raw user text and identity SYNCHRONOUSLY. A group
+		// serves many senders: passing the exact inbound string (not a time-window
+		// query) means a queued job can never pick up another person's message, and
+		// the actor captured here is the verified owner the fact is written under.
+		if (!userText || !userText.trim()) return;
 
-		// Snapshot THIS turn's transcript and identity SYNCHRONOUSLY, before the
-		// async job. A group serves many senders: capturing the actor here means a
-		// queued job always writes under the exact verified identity (and thus the
-		// exact scope/owner) of the turn that produced the facts, never the next
-		// turn's sender. The 1s lookback keeps a same-tick user row; the char cap
-		// keeps the side call small.
-		let transcript = "";
-		try {
-			transcript = this.history
-				.listMessagesSince(conversationId, startedAt - 1_000, 40)
-				.filter((r) => r.content && r.content.trim())
-				.map((r) => `${r.role === "user" ? "user" : "assistant"}: ${r.content}`)
-				.join("\n")
-				.slice(-12_000);
-		} catch {
-			return;
-		}
-		if (transcript.trim().length < 16) return;
-
-		// Serialize per conversation: never run two side LLM calls at once, but
-		// never drop a turn either. Each job chains onto the previous one, so turns
-		// finishing while a job runs are processed in order with their own snapshot.
+		// Serialize per conversation so writes stay ordered; each job keeps its own
+		// snapshot, so a turn finishing while a job runs is queued, never dropped,
+		// and can never be misattributed to the next turn's sender.
 		const previous = this.sedimentChain.get(conversationId) ?? Promise.resolve();
 		const job = previous
 			.catch(() => {}) // a failed job must not break the chain
-			.then(() => this.runSedimentJob(conversationId, transcript, actor));
+			.then(() => this.runSedimentJob(conversationId, userText, actor));
 		// Drop the settled chain entry so the Map does not grow without bound.
 		const prune = job
 			.catch(() => {})
@@ -1847,13 +1829,16 @@ export class EmployeeEngine implements EmployeeRuntime {
 		this.sedimentChain.set(conversationId, prune);
 	}
 
-	/** One queued sedimentation job: extract → admit → write, fully best-effort. */
-	private async runSedimentJob(conversationId: string, transcript: string, actor?: InboundActor): Promise<void> {
-		const signal = this.beginSideLlmCall(conversationId, 120_000);
+	/** One queued verbatim-sedimentation job: admit → resolve scope → write. Pure DB, no LLM. */
+	private async runSedimentJob(conversationId: string, userText: string, actor?: InboundActor): Promise<void> {
 		try {
-			const reply = await this.complete(SEDIMENT_SYSTEM, buildSedimentPrompt(transcript), { signal, timeoutMs: 120_000 });
-			const facts = parseSedimentReply(reply);
-			if (facts.length === 0) return;
+			const admission = admitRawUserInput(userText);
+			if (admission.reason === "empty") return;
+			if (admission.reason === "secret") {
+				console.warn("[sediment] skipped a user message containing a credential/secret — not stored");
+				return;
+			}
+			const content = admission.content;
 
 			const local = isLocalConversation(conversationId);
 			const ctx = deriveMemoryContext(actor, conversationId);
@@ -1874,35 +1859,21 @@ export class EmployeeEngine implements EmployeeRuntime {
 			const owner = ownerForScope(scope, ctx);
 			if (scope !== "profile" && !owner) return; // no verified actor → fail closed
 
-			// Dedupe against titles already visible in this exact write context
-			// (read-only preview; does not inflate hit_count).
-			const existing = new Set(
-				this.knowledge
-					.peekMemoryTitles({ personOwner: ctx.personOwner, conversationOwner: ctx.conversationOwner }, 200)
-					.map((m) => m.title),
-			);
-			const { admitted, rejected } = admitSedimentedFacts(facts, existing);
-			for (const reason of [...new Set(rejected.map((r) => r.reason))]) {
-				console.warn(`[sediment] skipped ${rejected.filter((r) => r.reason === reason).length} fact(s): ${reason}`);
-			}
-			for (const fact of admitted) {
-				this.knowledge.saveMemory({
-					title: fact.title,
-					content: fact.content,
-					scope: scope === "profile" ? null : scope,
-					owner,
-					summary: fact.title.slice(0, 120),
-				});
-			}
-			if (admitted.length > 0) {
-				console.warn(`[sediment] saved ${admitted.length} fact(s) scope=${scope} conversation=${conversationId}`);
+			// Mechanical title from the user's own words — never a model summary. The
+			// FULL verbatim text is always kept in content regardless of title length.
+			const title = buildRawMemoryTitle(content);
+			const result = this.knowledge.saveRawUserMemory({
+				content,
+				scope: scope === "profile" ? null : scope,
+				owner,
+				title,
+				summary: title.slice(0, 120),
+			});
+			if (result.created) {
+				console.warn(`[sediment] stored verbatim user message scope=${scope} conversation=${conversationId}`);
 			}
 		} catch (err) {
-			if (!String((err as Error)?.message).includes("abort")) {
-				console.warn("[sediment] auto-sedimentation failed:", err instanceof Error ? err.message : err);
-			}
-		} finally {
-			this.endSideLlmCall(conversationId);
+			console.warn("[sediment] verbatim sedimentation failed:", err instanceof Error ? err.message : err);
 		}
 	}
 
@@ -3694,17 +3665,16 @@ export class EmployeeEngine implements EmployeeRuntime {
 			if (described) outError = outError ? `${described}（系统错误：${outError}）` : described;
 		}
 
-		// Post-turn auto-sedimentation (user ruling 2026-11-24): best-effort capture
-		// of reusable facts shared in this chat. Fire-and-forget AFTER delivery &
-		// telemetry; ephemeral eval/learn passes and narration-only turns have no
-		// trustworthy assistant content to sediment.
+		// Post-turn verbatim sedimentation (user ruling 2026-11-24): store the
+		// person's raw input, no LLM/generalization. Fire-and-forget AFTER delivery
+		// & telemetry; ephemeral eval turns and suppressed-narration turns skip it.
 		if (!ctx?.ephemeral && !narrationSuppressed) {
 			this.autoSedimentTurn({
 				conversationId,
-				startedAt: turnStartedAt,
 				actor: ctx?.actor,
 				hardError: outError,
 				deterministic,
+				userText: message,
 			});
 		}
 
