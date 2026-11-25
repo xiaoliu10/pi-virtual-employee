@@ -4,6 +4,22 @@
 
 开源前的内部迭代细节不在此逐一罗列（完整历史见 git log）；以下从开源基线版本开始记录。
 
+## 0.2.241
+
+### English
+
+- Group and 1:1 chats now automatically store each person's raw input as retrievable knowledge. The text is saved verbatim — no LLM summarization or generalization — and only credentials (passwords, tokens, verification codes, ID/bank numbers) are refused. (#241)
+- These verbatim entries are never auto-injected into the model context; they surface only through the knowledge-base search tool, while `remember`-written memory keeps normal context injection. (#241)
+- Verbatim entries cannot be rewritten by memory consolidation. Recall-based cleanup now applies only to auto-managed entries (verbatim/learned/derived), never to manual or pending-review entries; any entry ever recalled is kept. (#241)
+- Retrieval ranking boosts frequently recalled and recently used entries; cold entries stay searchable and are only archived/deleted on the decay schedule. (#241)
+
+### 中文
+
+- 群聊和单聊现在会把对方每轮输入的原文自动存为可检索知识：原样完整保存，不经模型提炼或概括；仅密码、令牌、验证码、身份证/银行卡号等凭据会被拦截。（#241）
+- 这些原文条目不自动注入模型上下文，只在员工调用知识库查询工具时按需命中；通过「记住」写入的记忆仍按原机制自动注入。（#241）
+- 原文条目不被「记忆巩固」改写。召回清理只作用于自动管理的条目（原文/AI沉淀/AI归纳），手工条目与待人工评审条目不参与；凡被召回过的条目都会保留。（#241）
+- 检索排序对频繁召回、近期使用的条目加权；冷门条目不隐藏、仍可检索，仅按衰减节奏归档或删除。（#241）
+
 ## 0.2.240
 
 ### English
