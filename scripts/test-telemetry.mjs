@@ -160,7 +160,7 @@ test("stored error text is truncated so a failure can't dump a page into the DB"
 });
 
 test("the correction label is narrow: real corrections yes, ordinary chatter no", () => {
-	for (const text of ["不对，我要的是上周的", "你又说错了", "我不是说了按门店汇总吗", "这个数字又错了", "that's wrong", "not what I asked"]) {
+	for (const text of ["不对，我要的是上周的", "你又说错了", "我不是说了按门店汇总吗", "这个数字又错了", "that's wrong", "not what I asked", "登录的账号用错了", "账号不对，重新登录", "你又登错了", "不是这个号", "名字不对，换一个", "已经说了多少次了", "wrong account, use the other one", "I told you already"]) {
 		assert.equal(looksLikeCorrection(text), true, `should be flagged: ${text}`);
 	}
 	for (const text of [
@@ -170,6 +170,9 @@ test("the correction label is narrow: real corrections yes, ordinary chatter no"
 		"确认",
 		"", // empty
 		"这是一段很长的说明".repeat(60), // over the length bound → ignored, not scanned
+		// NB: directive wording like 「账号不对就换备用号」 WILL weakly match — the
+		// label is deliberately wording-based; precision is enforced at the
+		// sedimentation gate (real-sender check), not here.
 	]) {
 		assert.equal(looksLikeCorrection(text), false, `should NOT be flagged: ${text.slice(0, 20)}`);
 	}
