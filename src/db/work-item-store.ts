@@ -172,6 +172,13 @@ export class WorkItemStore {
 		return !!row;
 	}
 
+	/** Per-turn discovery. Project only the fields the chat needs, from its own source. */
+	activeBriefsForSource(source: string): Pick<WorkItemRow, "id" | "title" | "status">[] {
+		return this.db.prepare(
+			"SELECT id, title, status FROM work_items WHERE origin_conversation = ? AND status NOT IN ('done','cancelled') ORDER BY updated_at DESC, id LIMIT 4",
+		).all(source) as Pick<WorkItemRow, "id" | "title" | "status">[];
+	}
+
 	listByStatus(...statuses: WorkItemStatus[]): WorkItemRow[] {
 		if (!statuses.length) return [];
 		return this.db.prepare(`SELECT * FROM work_items WHERE status IN (${statuses.map(() => "?").join(",")}) ORDER BY updated_at DESC`).all(...statuses) as WorkItemRow[];

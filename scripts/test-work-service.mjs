@@ -10,8 +10,8 @@ import { buildSync } from "esbuild";
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const tmp = await mkdtemp(join(root, "node_modules/.work-service-test-"));
 after(() => rm(tmp, { recursive: true, force: true }));
-buildSync({ stdin: { contents: 'export * from "./src/scheduler/work-service.ts"; export * from "./src/db/work-item-store.ts"; export { ContextStore } from "./src/context/store.ts";', resolveDir: root, loader: "ts" }, outfile: join(tmp, "service.mjs"), bundle: true, platform: "node", format: "esm", packages: "external" });
-const { WorkService, WorkItemStore, buildWorkLearning, pushHeaderLabel, buildRecoveryBrief, timeoutPauseQuestion, ContextStore } = await import(pathToFileURL(join(tmp, "service.mjs")));
+buildSync({ stdin: { contents: 'export * from "./src/scheduler/work-service.ts"; export * from "./src/db/work-item-store.ts"; export { ContextStore } from "./src/context/store.ts"; export { createWorkTools } from "./src/engine/tools/work.ts";', resolveDir: root, loader: "ts" }, outfile: join(tmp, "service.mjs"), bundle: true, platform: "node", format: "esm", packages: "external" });
+const { createWorkTools, WorkService, WorkItemStore, buildWorkLearning, pushHeaderLabel, buildRecoveryBrief, timeoutPauseQuestion, ContextStore } = await import(pathToFileURL(join(tmp, "service.mjs")));
 const schema = (await readFile(join(root, "src/db/sqlite.ts"), "utf8")).match(/CREATE TABLE IF NOT EXISTS work_items \([\s\S]*?\);/)[0];
 const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(r => setImmediate(r)); };
 function deferred() { let resolve, reject; const promise = new Promise((r, j) => { resolve = r; reject = j; }); return { promise, resolve, reject }; }
@@ -107,6 +107,24 @@ test("done persists, each turn and KB see fresh conditions/progress/lessons; onl
 	assert.doesNotMatch(h.pushes[0].text, /TASK_DONE/);
 	assert.deepEqual(h.released, [`work:${item.id}`]);
 	assert.equal(h.clock.timers.size, 0);
+});
+
+test("chat changes reach the next autonomous window via persisted source-scoped fields", async t => {
+	const h = fixture(t);
+	const item = h.create();
+	const other = h.create("waiting_human", { originConversation: "dt:other" });
+	h.create("cancelled");
+	assert.deepEqual(h.store.activeBriefsForSource("dt:source").map(row => row.id), [item.id]);
+	const tool = createWorkTools({ workItems: h.store, config: { all: () => ({security: { adminStaffIds: ["admin"], people: [] }}) }, conversationId: "dt:source", resolveActor: () => ({senderId: "admin", chatType: "single", channel: "dingtalk"}) }).find(t => t.name === "manage_work_items");
+	const change = {action: "update", id: item.id, conditions: "上游每10分钟生成一批数据，以本轮取数为准", goal: "核实异常并汇总"};
+	const denied = await tool.execute("other", {...change, id: other.id});
+	assert.equal(denied.details.ok, false);
+	const result = await tool.execute("change", change);
+	assert.equal(result.details.updated, true);
+	assert.equal(result.details.effective.status, "queued");
+	h.service.start(); await flush();
+	assert.match(h.sends[0].message, /核实异常并汇总/);
+	assert.match(h.sends[0].message, /以本轮取数为准/);
 });
 
 test("scheduled window delivers its complete report, including earlier turns", async t => {

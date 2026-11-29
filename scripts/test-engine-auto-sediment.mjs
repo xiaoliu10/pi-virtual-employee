@@ -208,7 +208,7 @@ test("an ephemeral (eval) turn does not sediment", async (t) => {
 	assert.deepEqual(saved, [], "ephemeral turns leave no memory behind");
 });
 
-test("unattended sched:/work: turns never trigger sedimentation", async (t) => {
+test("unattended sched:/work: machine turns never trigger sedimentation", async (t) => {
 	for (const cid of ["sched:task-9@1700", "work:item-3"]) {
 		const { engine, saved } = makeEngine(t);
 		const agent = engine.getOrCreateSession(cid);
@@ -216,7 +216,37 @@ test("unattended sched:/work: turns never trigger sedimentation", async (t) => {
 			actor: { senderId: "staff-sched", channel: "scheduler", chatType: "single" },
 		});
 		await settle();
-		assert.deepEqual(saved, [], `${cid} is unattended execution, not a person teaching in chat`);
+		assert.deepEqual(saved, [], `${cid} machine turn (scheduler identity) is unattended execution, not a person teaching`);
+	}
+});
+
+test("a person's correction inside a work:/sched: conversation DOES sediment (2026-11-29)", async (t) => {
+	// The 144 Nova incident: the user corrected the login account in the worker
+	// conversation; that teaching message must be persisted verbatim.
+	for (const cid of ["work:item-7", "sched:task-2@1700"]) {
+		const { engine, saved } = makeEngine(t);
+		const agent = engine.getOrCreateSession(cid);
+		await engine.send(agent, "登录的账号用错了，以后都用这个正确的。", {
+			actor: { senderId: "staff-boss", channel: "dingtalk", chatType: "single" },
+		});
+		await settle();
+		assert.equal(saved.length, 1, `${cid} correction from a real sender must be stored`);
+		assert.equal(saved[0].content, "登录的账号用错了，以后都用这个正确的。");
+		assert.ok(saved[0].owner?.endsWith("staff-boss"), "bound to the correcting sender");
+	}
+});
+
+test("a correction-worded MACHINE prompt in sched:/work: does NOT sediment", async (t) => {
+	// Task instructions may contain 「账号不对就换备用」 and false-hit the word
+	// list; carried by scheduler identity they are the machine speaking.
+	for (const cid of ["sched:task-3@1700", "work:item-4"]) {
+		const { engine, saved } = makeEngine(t);
+		const agent = engine.getOrCreateSession(cid);
+		await engine.send(agent, "登录账号用错了就换备用号，继续对账。", {
+			actor: { senderId: "staff-sched", channel: "scheduler", chatType: "single" },
+		});
+		await settle();
+		assert.deepEqual(saved, [], `${cid} machine-prompt turn must not sediment`);
 	}
 });
 
