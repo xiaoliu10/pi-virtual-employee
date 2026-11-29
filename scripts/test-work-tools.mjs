@@ -645,6 +645,25 @@ test("update refuses mid-window rewrites (stale window could overwrite); queued/
 	assert.equal(proposed.rows.get(ID).title, "提案也能先改标题");
 });
 
+test("chat edits retain old cadence and scheduled time across append and replacement", async () => {
+	const old = "活动时段每10分钟执行一次。";
+	const next = Date.now() + 3_600_000;
+	const f = fixture({rows: [row({status: "scheduled", conditions: old, next_check_at: next})]});
+	const update = fields => f.items({action: "update", id: ID, ...fields});
+	const full = old + "核实后汇报。";
+	assert.equal((await update({conditions: full})).details.ok, true);
+	const note = "错过跟进时先检查积压记录。";
+	assert.equal((await update({appendConditions: note})).details.ok, true);
+	assert.equal((await update({appendConditions: note})).details.ok, true);
+	assert.equal(f.rows.get(ID).conditions, full + "\n" + note);
+	assert.equal(f.rows.get(ID).next_check_at, next);
+	for (const fields of [{conditions: full + "每20分钟复查"}, {appendConditions: "每10分钟执行一次"}, {repeatMinutes: 10, goal: "覆盖目标"}, {conditions: "A", appendConditions: "B"}, {appendConditions: " "}, {appendConditions: "长".repeat(1000)}]) {
+		const before = f.writes.length;
+		assert.equal((await update(fields)).details.ok, false);
+		assert.equal(f.writes.length, before);
+	}
+});
+
 test("update acknowledgement names the updated title when rewritten", async () => {
 	const f = fixture({ rows: [row({ status: "waiting_human", created_by: "admin" })] });
 	const result = await f.items({ action: "update", id: ID, title: "新标题", conditions: "新条件" });
