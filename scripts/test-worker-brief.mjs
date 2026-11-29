@@ -112,7 +112,7 @@ test("no other tasks → boundary says so instead of pointing at an empty sectio
 	const out = engine.withWorkerTaskBrief("worker:taskC", MSG);
 	assert.match(out, /【你手上的任务】/);
 	assert.doesNotMatch(out, /把上面其他任务的状态转述/, "no dangling reference to an absent section");
-	assert.match(out, /本会话没有查到其他任务/, "the no-others wording is used instead");
+	assert.match(out, /本会话没有查到其他派发给 worker 的任务/, "the no-others wording is used instead");
 });
 
 test("limit+1 fetch: the own task (usually newest) must not eat an others slot (review #6)", () => {
@@ -170,4 +170,16 @@ test("buildTurnInputFor composes brief + memory prefix; the durable path wires i
 	assert.ok(appendIdx >= 0 && effectiveIdx > appendIdx, "appendMessage(raw) precedes the composed text — prefixes never persist");
 });
 
-console.log("worker-brief runtime coverage: 8 tests");
+test("IM and worker review the same live source tasks on every turn", () => {
+	const engine = mkEngine();
+	let title = "查待办";
+	engine.workItems = { activeBriefsForSource: source => source === "dt:group:g1" ? [{ id: "item-a", title, status: "scheduled" }] : [] };
+	for (const cid of ["dt:group:g1", "worker:taskC"]) {
+		const text = engine.buildTurnInputFor(cid, MSG);
+		assert.match(text, /item-a/);
+		assert.ok(text.endsWith(MSG));
+	}
+	title = "新目标";
+	assert.match(engine.buildTurnInputFor("worker:taskC", MSG), /新目标/);
+	assert.doesNotMatch(engine.buildTurnInputFor("dt:other", MSG), /item-a/);
+});

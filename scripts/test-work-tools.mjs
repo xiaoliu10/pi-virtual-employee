@@ -592,6 +592,8 @@ test("update reschedules a waiting_human item and rewrites conditions without an
 	const result = await f.items({ action: "update", id: ID, nextCheck: "30m", conditions: "等晚间批次生成后再查", reason: "等批次" });
 	assert.equal(result.details.ok, true);
 	assert.equal(result.details.applied.length, 2);
+	assert.equal(result.details.effective.nextCheckAt, f.rows.get(ID).next_check_at);
+	assert.equal(result.details.effective.fixedInterval, false);
 	const item = f.rows.get(ID);
 	assert.equal(item.status, "scheduled");
 	assert.equal(item.question, null, "reschedule clears the human question");
@@ -607,6 +609,9 @@ test("update reschedules a waiting_human item and rewrites conditions without an
 });
 
 for (const [label, status, params, pattern] of [
+	["unsupported ten-minute recurring follow-up", "scheduled", { conditions: "每十分钟跟进", repeatMinutes: 10 }, /至少需要 15 分钟/],
+	["text-only promise of ten-minute execution", "scheduled", { conditions: "活动时段每10分钟执行一次", nextCheck: "30m" }, /至少需要 15 分钟/],
+	["recurrence is not one nextCheck", "queued", { repeatMinutes: 30, nextCheck: "30m" }, /固定周期/],
 	["invalid nextCheck", "waiting_human", { nextCheck: "垃圾" }, /15 分钟|非法/],
 	["too-near nextCheck", "waiting_human", { nextCheck: "1m" }, /15 分钟/],
 	["nextCheck while working", "working", { nextCheck: "30m" }, /pause|等本轮结束/],
