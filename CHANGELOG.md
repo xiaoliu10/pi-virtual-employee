@@ -4,6 +4,16 @@
 
 开源前的内部迭代细节不在此逐一罗列（完整历史见 git log）；以下从开源基线版本开始记录。
 
+## 0.2.243
+
+### English
+
+- Administrators can append instructions to an autonomous task in chat. Existing conditions are preserved, and repeating the same addition keeps a single copy. Editing other conditions now works when the task already contains a polling interval. (#246)
+
+### 中文
+
+- 管理员可以在对话中给自主任务追加执行要求。VE 会保留已有条件，重复追加同一条要求时只保留一份。即使任务里已有跟进间隔，也能正常编辑其他条件。（#246）
+
 ## 0.2.242
 
 ### English
