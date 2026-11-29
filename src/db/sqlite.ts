@@ -383,6 +383,7 @@ function migrate(db: DB): void {
 			updated_at           INTEGER NOT NULL
 		);
 		CREATE INDEX IF NOT EXISTS idx_work_items_due ON work_items(status, next_check_at);
+		CREATE INDEX IF NOT EXISTS idx_work_items_active_source ON work_items(origin_conversation, updated_at DESC, id) WHERE status NOT IN ('done','cancelled');
 	`);
 	migrateWorkItems(db);
 

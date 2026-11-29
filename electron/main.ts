@@ -1884,7 +1884,7 @@ ${tailForProgress(decision.text)}`;
 				const store = workItemStore;
 				if (!store) return null;
 				const probe = instruction.replace(/继续$/, "").trim().slice(0, 40);
-				const all = store.list();
+				const all = store.list().filter(it => it.origin_conversation === sourceConversation);
 				const byTitle = all.find((it) => !["done", "cancelled"].includes(it.status) && it.title.includes(probe) && probe.length >= 6);
 				const bySource = all
 					.filter((it) => it.origin_conversation === sourceConversation && !["done", "cancelled"].includes(it.status))
