@@ -64,6 +64,17 @@ function titleParam(p: { title?: string }): string {
 	return sanitizeWorkItemTitle(p.title ?? "", 80);
 }
 
+function addedPollingMinutes(before: string, after: string): number | undefined {
+	const pattern = /(?:每(?:隔)?\s*(\d+)\s*分钟(?:\s*(?:跟进|执行|巡检|复查)(?:一次)?|\s*一次(?:跟进|执行|巡检|复查)?)|(?:跟进|执行|巡检|复查)(?:间隔|频率)(?:改为|为|是|改成)?\s*(\d+)\s*分钟)/g;
+	const existing = Array.from(before.matchAll(pattern), m => m[0]);
+	for (const match of after.matchAll(pattern)) {
+		const index = existing.indexOf(match[0]);
+		if (index < 0) return Number(match[1] ?? match[2]);
+		existing.splice(index, 1);
+	}
+	return undefined;
+}
+
 function collectRewrites(p: { title?: string; goal?: string; conditions?: string }): { fields: Rewrite[] } | { failure: string } {
 	const fields: Rewrite[] = [];
 	for (const { key, label, limit } of REWRITE_FIELDS) {
@@ -254,7 +265,7 @@ export function createWorkTools(deps: {
 			"action=create：来源会话的管理员要求**直接创建**自主任务时一步到位（field 2026-10-17：说「重建自主任务」「建一个自主任务」就用这个，不要退而用 create_scheduled_task——那是定时任务，另一套东西）；需要 title + goal，可附 conditions；创建即入队开工；巡检/监控/每日对账类**常驻任务**必须带 resident=true（无自然终点，不允许自行 DONE，field 2026-10-17：每日对账巡检被模型在无异常日宣布 DONE 杀死）；" +
 			"action=confirm：来源会话的管理员在当前消息明确「确认创建」后开工；可按管理员要求附带改写后的 title/goal/conditions（例如删掉「每天16:30」改为按需跟进），不必原样接受提案；" +
 			"action=resume：来源会话的管理员恢复等待人工/资源的任务——把答复直接告诉员工即可（无需确认口令），answer 持久化为下一轮输入；【铁律】当管理员在会话里直接提供了内容（验证码、账号、参数、决定），而本来源会话有任务正处于 waiting_human/等待人工，这条消息就是给那个任务的答复——直接 resume 它，**严禁** create_scheduled_task 另建任务接手（那会让原任务永远卡住、现场跑两份重复工作，2026-10-17 现场教训）；" +
-			"用户要求每隔一段时间反复执行时，update 必须提供 repeatMinutes 以核实调度能力；只改 conditions 只会修改下一窗口读到的文字。仅改一次跟进才用 nextCheck。" +
+			"用户要求每隔一段时间反复执行时，update 必须提供 repeatMinutes 以核实调度能力；只改 conditions 只会修改下一窗口读到的文字。仅改一次跟进才用 nextCheck。对话里追加执行要求用 appendConditions，只传新增原文；替换或删除条件才用 conditions。" +
 			"action=update：按管理员要求调整自主任务——title/goal/conditions 在非执行中状态（排队/等待人工/已计划/提案）可改；执行中请先 action=pause 暂停再调整（避免在飞窗口覆盖你的修改）；nextCheck 可改约下次跟进时间（距现在至少 15 分钟，仅排队/等待人工/已计划状态可改，执行中不能改期）；maxMinutes 可调本任务的窗口时长上限（分钟，仅排队/等待人工/已计划状态可改；执行中不能改——当前窗口按开工时的上限跑完，改动对下一个窗口生效）——任务连续因时间上限顺延、装不进窗口时用它调大，比拆任务更顺手；" +
 			"action=pause：管理员暂停执行中/排队/计划中的任务，尽快中止当前窗口并等待管理员明确恢复；" +
 			"action=cancel：来源会话的管理员取消未完成任务。id 可用 list 中的唯一短前缀，歧义时必须提供完整 id。",
@@ -269,6 +280,7 @@ export function createWorkTools(deps: {
 			title: opt(str({ description: "confirm/update 时按管理员要求改写的标题（≤80 字）；不修改则省略" })),
 			goal: opt(str({ description: "confirm/update 时按管理员要求改写的目标（≤2000 字）；不修改则省略" })),
 			conditions: opt(str({ description: "confirm/update 时按管理员要求改写的执行条件（≤1000 字）；不修改则省略" })),
+			appendConditions: opt(str({ description: "update 时追加执行条件，与 conditions 互斥。保留已有条件，合计最多 1000 字。" })),
 			repeatMinutes: opt(num({ description: "用户要求长期固定间隔时填写其分钟数，工具会校验当前自主任务支持的调度方式。" })),
 			nextCheck: opt(str({ description: "update 时改约下次跟进时间，如「30m」「明天09:40」（距现在至少 15 分钟）；仅排队/等待人工/已计划状态可改" })),
 			reason: opt(str({ description: "update 时为改期写明依据（随 nextCheck 保存）；pause 时为暂停原因" })),
@@ -278,7 +290,7 @@ export function createWorkTools(deps: {
 		async execute(_toolCallId, params) {
 			const p = params as {
 				action: "list" | "get" | "mine" | "create" | "confirm" | "resume" | "cancel" | "update" | "pause";
-				repeatMinutes?: number; id?: string; answer?: string; title?: string; goal?: string; conditions?: string; nextCheck?: string; reason?: string; resident?: boolean; maxMinutes?: number;
+				appendConditions?: string; repeatMinutes?: number; id?: string; answer?: string; title?: string; goal?: string; conditions?: string; nextCheck?: string; reason?: string; resident?: boolean; maxMinutes?: number;
 			};
 			if (!["list", "get", "mine", "create", "confirm", "resume", "cancel", "update", "pause"].includes(p.action)) return failure("未知的自主任务操作。");
 			// Worker windows (work:<id>) are the router/worker async-call mechanism
@@ -530,14 +542,18 @@ export function createWorkTools(deps: {
 			}
 
 			if (p.action === "update") {
-				// Some models copy an explicit polling request into conditions instead of
-				// setting repeatMinutes. Catch the task's own follow-up cadence only;
-				// business conditions such as “每10分钟生成一批数据” remain ordinary text.
-				const polling = typeof p.conditions === "string" && p.conditions !== item.conditions
-					? /(?:每(?:隔)?\s*(\d+)\s*分钟(?:\s*(?:跟进|执行|巡检|复查)(?:一次)?|\s*一次(?:跟进|执行|巡检|复查)?)|(?:跟进|执行|巡检|复查)(?:间隔|频率)(?:改为|为|是|改成)?\s*(\d+)\s*分钟)/.exec(p.conditions)
-					: null;
-				if (p.repeatMinutes !== undefined || polling) {
-					const minutes = p.repeatMinutes ?? Number(polling?.[1] ?? polling?.[2]);
+				let conditions = p.conditions;
+				const previous = item.conditions ?? "";
+				if (p.appendConditions !== undefined) {
+					if (conditions !== undefined) return failure("conditions 与 appendConditions 只能选一个。");
+					if (typeof p.appendConditions !== "string" || !p.appendConditions.trim()) return failure("追加的执行条件不能为空。");
+					const note = p.appendConditions.trim();
+					const alreadyPresent = ("\n" + previous + "\n").includes("\n" + note + "\n");
+					conditions = alreadyPresent ? previous : [previous, note].filter(Boolean).join("\n");
+				}
+				const minutes = p.repeatMinutes ?? (typeof conditions === "string" && conditions !== previous
+					? addedPollingMinutes(previous, conditions) : undefined);
+				if (minutes !== undefined) {
 					const min = MIN_NEXT_CHECK_MS / 60_000;
 					const reason = Number.isFinite(minutes) && minutes < min ? `单次跟进也至少需要 ${min} 分钟。` : "";
 					return failure(reason + "自主任务按每轮结果决定下次时间，只支持改约单次跟进。固定周期需要定时任务。本次没有写入任何变更。");
@@ -549,10 +565,10 @@ export function createWorkTools(deps: {
 				// silently overwrite the admin's new values (Copilot review 2026-10-02).
 				// Refuse mid-window rewrites instead of racing the active window:
 				// pause → update → resume is the safe path.
-				if (item.status === "working" && (p.title !== undefined || p.goal !== undefined || p.conditions !== undefined || p.nextCheck !== undefined || p.maxMinutes !== undefined))
+				if (item.status === "working" && (p.title !== undefined || p.goal !== undefined || conditions !== undefined || p.nextCheck !== undefined || p.maxMinutes !== undefined))
 					return failure("任务正在执行中，本轮已按旧目标/条件开工；为避免在飞窗口覆盖你的修改，请先 action=pause 暂停后再调整（或等本轮结束）。");
-				// Atomic adjust: validate every provided field before any write.
-				const rewrites = collectRewrites(p);
+				// Validate all provided fields before writing.
+				const rewrites = collectRewrites({ ...p, conditions });
 				if ("failure" in rewrites) return failure(rewrites.failure);
 				let nextCheckAt: number | undefined;
 				if (p.nextCheck !== undefined) {

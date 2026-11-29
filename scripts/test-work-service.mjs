@@ -116,7 +116,8 @@ test("chat changes reach the next autonomous window via persisted source-scoped 
 	h.create("cancelled");
 	assert.deepEqual(h.store.activeBriefsForSource("dt:source").map(row => row.id), [item.id]);
 	const tool = createWorkTools({ workItems: h.store, config: { all: () => ({security: { adminStaffIds: ["admin"], people: [] }}) }, conversationId: "dt:source", resolveActor: () => ({senderId: "admin", chatType: "single", channel: "dingtalk"}) }).find(t => t.name === "manage_work_items");
-	const change = {action: "update", id: item.id, conditions: "上游每10分钟生成一批数据，以本轮取数为准", goal: "核实异常并汇总"};
+	h.store.setField(item.id, "conditions", "活动时段每10分钟执行一次。");
+	const change = {action: "update", id: item.id, appendConditions: "跟进错过时先核实最新数据。", goal: "核实异常并汇总"};
 	const denied = await tool.execute("other", {...change, id: other.id});
 	assert.equal(denied.details.ok, false);
 	const result = await tool.execute("change", change);
@@ -124,7 +125,7 @@ test("chat changes reach the next autonomous window via persisted source-scoped 
 	assert.equal(result.details.effective.status, "queued");
 	h.service.start(); await flush();
 	assert.match(h.sends[0].message, /核实异常并汇总/);
-	assert.match(h.sends[0].message, /以本轮取数为准/);
+	assert.ok(h.sends[0].message.includes("活动时段每10分钟执行一次。\n跟进错过时先核实最新数据。"));
 });
 
 test("scheduled window delivers its complete report, including earlier turns", async t => {
