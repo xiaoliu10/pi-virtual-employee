@@ -195,7 +195,10 @@ const truncate = (text: string | undefined): string | undefined => {
 export function looksLikeCorrection(text: string): boolean {
 	const t = (text ?? "").trim();
 	if (t.length === 0 || t.length > 400) return false;
-	return /(不对|错了|不是这个|又错|搞错|理解错|我说的是|我不是说|应该是|who said|again wrong|that'?s wrong|not what i (asked|said))/i.test(t);
+	// 2026-11-29: field corrections phrased as 「用错/登错/账号不对/说了多少次」
+	// (144 Nova login-account incident) were missed by the narrow list, so the
+	// RSI rules pipeline never saw them. Extended, still bounded to ≤400 chars.
+	return /(不对|错了|不是这个|又错|搞错|理解错|我说的是|我不是说|应该是|用错|登错|账号不对|账号错|不是这个号|名字不对|发错|说了多少次|我说过多少次|教了多少次|纠正了多少次|who said|again wrong|that'?s wrong|not what i (asked|said)|wrong (account|user(?:name)?|id)|used the wrong|i told you(?: already)?|how many times)/i.test(t);
 }
 
 export type TelemetryObservation =

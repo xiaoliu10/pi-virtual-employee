@@ -1786,16 +1786,21 @@ export class EmployeeEngine implements EmployeeRuntime {
 		userText: string;
 	}): void {
 		const { conversationId, userText, actor } = input;
-		// Only real conversations (IM group/1:1, widget, ACP, console) sediment.
-		// A failed / canned turn carries no trustworthy new input. work: autonomous
-		// items already sediment via the [[REMEMBER:]] work-turn path; sched: timed
-		// tasks are unattended machine executions, not a person teaching in chat.
-		if (
-			input.hardError ||
-			input.deterministic ||
-			isWorkConversation(conversationId) ||
-			conversationId.startsWith("sched:")
-		) return;
+		// A person CORRECTING the agent mid-task (144 Nova login-account incident,
+		// 2026-11-28) is teaching in chat even when the chat lives in a worker:/sched:
+		// conversation — that message must sediment. Machine turns (task prompts,
+		// autonomous retries) still never sediment: their "user text" is the machine's
+		// own prompt, not a person's words. hardError/deterministic turns carry no
+		// trustworthy new input either way.
+		const isMachineConversation = isWorkConversation(conversationId) || conversationId.startsWith("sched:");
+		// In machine conversations the turn's "user text" is the machine's own prompt
+		// (task instructions may themselves contain 「账号不对就换备用」 and false-hit
+		// the word list), so only a turn carried by a REAL verified sender counts —
+		// scheduler-reattached creator identity (channel=scheduler) is the machine
+		// speaking, not a person teaching. No actor → fail closed, skip.
+		const realSender = actor != null && actor.channel !== "scheduler";
+		const personCorrection = !isMachineConversation || (looksLikeCorrection(userText) && realSender);
+		if (input.hardError || input.deterministic || !personCorrection) return;
 		let cfg: AppConfig["kb"]["autoSediment"];
 		try {
 			cfg = this.config.all().kb.autoSediment;
