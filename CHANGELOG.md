@@ -4,6 +4,16 @@
 
 开源前的内部迭代细节不在此逐一罗列（完整历史见 git log）；以下从开源基线版本开始记录。
 
+## 0.2.244
+
+### English
+
+- Autonomous-task follow-up declarations that cannot land as written are now handled by cause instead of a blanket one-hour defer: an already-past slot runs once immediately; an interval below the 15-minute floor is scheduled at the floor with an honest notice; only truly unparseable times keep the default one-hour defer. Escalation copy now names the actual cause. (#248)
+
+### 中文
+
+- 自主任务的跟进声明无法按原样生效时，改为按原因分类处理，不再一律顺延一小时：已过期的时刻立即补跑一次；低于 15 分钟下限的间隔按最短间隔安排并如实说明；只有完全无法解析的时间才维持默认一小时顺延。暂停升级文案会写明真实原因。（#248）
+
 ## 0.2.243
 
 ### English
