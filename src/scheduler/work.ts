@@ -91,6 +91,10 @@ export interface WorkWindowDecision {
 	question?: string;
 	/** Parsed epoch ms for next_check decisions; undefined when unparseable. */
 	nextCheckAt?: number;
+	/** When nextCheckAt is undefined: why — the slot already passed (past),
+	 * the interval is under the policy floor (tooNear), or no time at all
+	 * (unparseable). Each recovery differs (see the scheduler's fallback). */
+	nextCheckFail?: NextCheckFail;
 	nextCheckReason?: string;
 	/** The raw time string as the model wrote it — surfaced in pause questions
 	 * so a malformed format is diagnosable without archaeology (field
@@ -144,20 +148,23 @@ const ALL_MARKS = [AUTONOMOUS_DONE_MARK, AUTONOMOUS_HUMAN_MARK, AUTONOMOUS_NEXT_
  *   short date 「10月8日」「10-08」「10/8」 optional clock → this year, or next
  *              year once past; weekday 「周五」「星期五 9:40」 → next occurrence
  * Explicit 明天/后天 ALWAYS means that day. Reject malformed, impossible, past
- * or <15-minute times (rather than silently scheduling them).
+ * or <15-minute times (rather than silently scheduling them) — explainNextCheck
+ * tells those three rejections apart.
  */
-export function parseNextCheck(raw: string, now = new Date()): number | undefined {
+/** Resolve the declared time WITHOUT the minimum-interval floor (still finite;
+ * clock forms roll to tomorrow as before). Internal to the two exports below. */
+function resolveNextCheck(raw: string, now = new Date()): number | undefined {
 	const s = raw.trim();
-	const valid = (at: number) => Number.isFinite(at) && at - now.getTime() >= MIN_NEXT_CHECK_MS ? at : undefined;
+	const finite = (at: number) => Number.isFinite(at) ? at : undefined;
 	const rel = /^(\d+)\s*(分钟|分|min|m|小时|h|时)$/i.exec(s);
 	if (rel) {
 		const unit = rel[2].toLowerCase();
 		const minutes = Number(rel[1]) * (unit === "h" || unit === "小时" || unit === "时" ? 60 : 1);
-		return valid(now.getTime() + minutes * 60_000);
+		return finite(now.getTime() + minutes * 60_000);
 	}
 	// 半小时 / N个半小时 — common spoken relatives the strict regex rejected.
 	const halfRel = /^(?:(\d+)\s*个\s*)?半小时$/.exec(s);
-	if (halfRel) return valid(now.getTime() + ((halfRel[1] ? Number(halfRel[1]) * 60 : 0) + 30) * 60_000);
+	if (halfRel) return finite(now.getTime() + ((halfRel[1] ? Number(halfRel[1]) * 60 : 0) + 30) * 60_000);
 	// ISO datetime; time part OPTIONAL (date-only → 09:00 local). Without a zone
 	// suffix the parts are constructed as LOCAL time — Date.parse would treat a
 	// date-only string as UTC (spec), silently shifting the day half the planet.
@@ -170,11 +177,11 @@ export function parseNextCheck(raw: string, now = new Date()): number | undefine
 		const minute = Number(min ?? 0);
 		const second = Number(sec ?? 0);
 		if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return undefined;
-		if (zone) return valid(Date.parse(s));
+		if (zone) return finite(Date.parse(s));
 		const target = new Date(Number(y), month - 1, day, hour, minute, second);
 		// Date normalizes overflow (2026-02-30 → Mar 2); the round-trip rejects it.
 		if (target.getDate() !== day || target.getMonth() !== month - 1) return undefined;
-		return valid(target.getTime());
+		return finite(target.getTime());
 	}
 
 	const time = /^(明天|后天|大后天)?\s*(早上|上午|中午|下午|傍晚|晚上)?\s*(\d{1,2})(?:[:：](\d{2})|点(?:(半)|(\d{1,2})分?)?)?$/.exec(s);
@@ -193,7 +200,7 @@ export function parseNextCheck(raw: string, now = new Date()): number | undefine
 		// passed this morning → tomorrow morning, not tonight 21:00.
 		if (dayOffset === 0 && (time[2] === "早上" || time[2] === "上午") && now.getHours() >= 12 && target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
 		if (target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
-		return valid(target.getTime());
+		return finite(target.getTime());
 	}
 
 	// Short date, optional clock: 「10月8日」「10-08 09:40」「10/8 14:30」.
@@ -218,7 +225,7 @@ export function parseNextCheck(raw: string, now = new Date()): number | undefine
 		// Date normalizes overflow (2月30日 → 3月2日); the round-trip rejects it.
 		if (target.getDate() !== day || target.getMonth() !== month - 1) return undefined;
 		if (target.getTime() <= now.getTime()) target.setFullYear(target.getFullYear() + 1);
-		return valid(target.getTime());
+		return finite(target.getTime());
 	}
 
 	// Weekday: 「周五」「星期五 9:40」「礼拜天 下午3点半」 → next occurrence.
@@ -235,9 +242,26 @@ export function parseNextCheck(raw: string, now = new Date()): number | undefine
 		const delta = (names.indexOf(weekday[1]) - target.getDay() + 7) % 7;
 		target.setDate(target.getDate() + delta);
 		if (target.getTime() <= now.getTime()) target.setDate(target.getDate() + 7);
-		return valid(target.getTime());
+		return finite(target.getTime());
 	}
 	return undefined;
+}
+
+export function parseNextCheck(raw: string, now = new Date()): number | undefined {
+	const at = resolveNextCheck(raw, now);
+	return at !== undefined && at - now.getTime() >= MIN_NEXT_CHECK_MS ? at : undefined;
+}
+
+/** Why parseNextCheck said no: the slot is already gone, the interval is under
+ * the floor, or the text means no time at all. Drives the scheduler's three
+ * different recoveries (immediate re-run / floor schedule / default defer).
+ * undefined = the declaration was usable as-is. */
+export type NextCheckFail = "past" | "tooNear" | "unparseable";
+export function explainNextCheck(raw: string, now = new Date()): NextCheckFail | undefined {
+	if (parseNextCheck(raw, now) !== undefined) return undefined;
+	const at = resolveNextCheck(raw, now);
+	if (at === undefined) return "unparseable";
+	return at < now.getTime() ? "past" : "tooNear";
 }
 
 /** Classify a window's final reply (markers stripped from the pushed text). */
@@ -262,6 +286,7 @@ export function parseWindowReply(reply: string, now = new Date()): WorkWindowDec
 		return {
 			kind: "next_check",
 			nextCheckAt,
+			nextCheckFail: nextCheckAt === undefined ? explainNextCheck(timePart ?? "", now) : undefined,
 			nextCheckReason: (reasonParts.join("|").trim() || undefined)?.slice(0, 200),
 			nextCheckRaw: (timePart ?? "").trim(),
 			text: stripMarkerLines(reply, ALL_MARKS),
@@ -366,7 +391,7 @@ export function buildWorkWindowPrefix(ctx: WorkItemWindowContext): string {
 			? [`- 本任务是**常驻巡检**：没有「全部完成」的一天，禁止输出 ${AUTONOMOUS_DONE_MARK}（引擎不会接受——会被当作「本轮无异常」自动按节奏顺延并推送管理员）。本轮若需交付明细或巡检报告，直接写在本窗口回复正文中，由引擎随窗口结果推送到来源会话（工作窗口没有自行推群的通用发消息工具；未经工具投递确认，绝不要在正文里写「报告已推群」）。本轮无异常/无事发生 → ${AUTONOMOUS_NEXT_CHECK_MARK} 按既定节奏顺延（连续正常可按你声明的策略降频）；只有管理员能 cancel 结束常驻任务。`]
 			: [`- 目标全部完成 → 最后一行单独写 ${AUTONOMOUS_DONE_MARK}，上方给出成果总结。`]),
 		needHumanBullet,
-		`- 本轮告一段落但目标未完成 → 最后一行单独写 ${AUTONOMOUS_NEXT_CHECK_MARK}: 下次跟进时间 | 原因。时间用以下三种写法之一：①「30分钟」「2小时」相对时间；②「2026-10-05 09:40」带年份的完整时间；③「9:40」「9点30」「明天 9:40」钟点。口语变体（「9点半」「上午9点」等）会尽量兼容，但解析不了会按默认 1 小时顺延（连续 3 次无法解析才会暂停；时间部分不能为空——先时间再「| 原因」；至少距现在 15 分钟；非法/过去/过近时间同样顺延不暂停）。下次时间完全由本次执行结果决定，不约定固定频率，一天可多次也可隔天：\n  · 有卡点（等第三方补数据、等对方处理、等资源）→ 不要盲目定时重试：如果不确定卡点何时解决，先写 ${AUTONOMOUS_HUMAN_MARK} 把问题抛出来问清楚（如「这个卡点大概什么时候能解决？」），按答复定下次时间；\n  · 时间常识：深夜/非工作时间对接方通常不会处理，把跟进推到对方可能处理的时间，不要空查；\n  · 按「观察点」安排：一天里哪些时刻会有新信息（数据生成、批次跑完、出结果）就在那些时刻查，一天可以多次（如 09:00 查昨日、12:30 查今日上午、15:00 查今日下午）；\n  · 发现异常可缩短间隔、提前再查；连续多轮全无异常且无新信息才拉长。时间必须写明依据，不要不加思考地默认「明天同一时间」。若写不出合法时间，系统会按默认 1 小时顺延并在推送里告知管理员，不会因格式问题暂停。`,
+		`- 本轮告一段落但目标未完成 → 最后一行单独写 ${AUTONOMOUS_NEXT_CHECK_MARK}: 下次跟进时间 | 原因。时间用以下三种写法之一：①「30分钟」「2小时」相对时间；②「2026-10-05 09:40」带年份的完整时间；③「9:40」「9点30」「明天 9:40」钟点。口语变体（「9点半」「上午9点」等）会尽量兼容，但解析不了会按默认 1 小时顺延（连续 3 次无法解析才会暂停；时间部分不能为空——先时间再「| 原因」；至少距现在 15 分钟；非法/过去/过近时间不会原样生效：过期的时刻会立即补跑一次（连续 3 次声明已过期时刻会暂停）；不足 15 分钟会按最短间隔 15 分钟安排；完全无法解析才默认 1 小时顺延）。下次时间完全由本次执行结果决定，不约定固定频率，一天可多次也可隔天：\n  · 有卡点（等第三方补数据、等对方处理、等资源）→ 不要盲目定时重试：如果不确定卡点何时解决，先写 ${AUTONOMOUS_HUMAN_MARK} 把问题抛出来问清楚（如「这个卡点大概什么时候能解决？」），按答复定下次时间；\n  · 时间常识：深夜/非工作时间对接方通常不会处理，把跟进推到对方可能处理的时间，不要空查；\n  · 按「观察点」安排：一天里哪些时刻会有新信息（数据生成、批次跑完、出结果）就在那些时刻查，一天可以多次（如 09:00 查昨日、12:30 查今日上午、15:00 查今日下午）；\n  · 发现异常可缩短间隔、提前再查；连续多轮全无异常且无新信息才拉长。时间必须写明依据，不要不加思考地默认「明天同一时间」。若写不出合法时间，系统会按默认 1 小时顺延并在推送里告知管理员，不会因格式问题暂停。`,
 		`- 工作过程中了解到执行条件（如「系统对账 08:00-09:30 自动跑，此时段勿手动对账」、依赖的单位/资源、账号权限边界）→ 立即用 manage_work 记录到条件里，后续窗口会带着这些条件工作。`,
 		lessonBullet,
 		unattendedBullet,

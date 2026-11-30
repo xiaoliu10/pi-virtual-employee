@@ -34,7 +34,7 @@ await build({
 	packages: "external",
 });
 const work = await import(pathToFileURL(bundle).href);
-const { parseWindowReply, parseNextCheck, buildWorkWindowPrefix, parseMiningReply, isDuplicateGoal, isSameDailySlot, nextRoutineStreak, DEFAULT_WINDOW_BUDGET } = work;
+const { parseWindowReply, parseNextCheck, explainNextCheck, buildWorkWindowPrefix, parseMiningReply, isDuplicateGoal, isSameDailySlot, nextRoutineStreak, DEFAULT_WINDOW_BUDGET } = work;
 
 test("parseWindowReply classifies the four window outcomes", () => {
 	const done = parseWindowReply("对账完成，共 1204 笔无异常。\n[[TASK_DONE]]");
@@ -216,6 +216,27 @@ test("follow-up strictly rejects impossible, past, malformed and <15-minute time
 	}
 	assert.equal(parseNextCheck("15min", now), now.getTime() + 15 * 60_000);
 	assert.equal(parseNextCheck("2026-09-30T10:15:00", now), now.getTime() + 15 * 60_000);
+});
+
+test("explainNextCheck separates past / tooNear / unparseable (2026-11-30 ruling)", () => {
+	const now = new Date("2026-11-30T10:00:00");
+	assert.equal(explainNextCheck("30m", now), undefined);
+	assert.equal(explainNextCheck("10分钟", now), "tooNear", "under the 15-min floor");
+	assert.equal(explainNextCheck("10:14", now), "tooNear");
+	assert.equal(explainNextCheck("2020-01-01T10:00:00", now), "past", "explicit slot already gone");
+	assert.equal(explainNextCheck("嘎嘎", now), "unparseable");
+	assert.equal(explainNextCheck("", now), "unparseable");
+	assert.equal(explainNextCheck("2026-02-30T10:00:00", now), "unparseable", "impossible date is not 'past'");
+	// Clock forms roll to tomorrow, so a passed wall-clock time is NOT 'past'.
+	assert.equal(explainNextCheck("09:00", now), undefined);
+});
+
+test("parseWindowReply carries the failure kind alongside the unusable declaration", () => {
+	const now = new Date("2026-11-30T10:00:00");
+	assert.equal(parseWindowReply("x\n[[NEXT_CHECK]]: 10分钟 | 依据", now).nextCheckFail, "tooNear");
+	assert.equal(parseWindowReply("x\n[[NEXT_CHECK]]: 2020-06-01 09:00 | 早该查", now).nextCheckFail, "past");
+	assert.equal(parseWindowReply("x\n[[NEXT_CHECK]]: 嘎嘎 | 批次后", now).nextCheckFail, "unparseable");
+	assert.equal(parseWindowReply("x\n[[NEXT_CHECK]]: 30m | 依据", now).nextCheckFail, undefined);
 });
 
 test("isSameDailySlot/nextRoutineStreak measure cron degeneration deterministically", () => {
