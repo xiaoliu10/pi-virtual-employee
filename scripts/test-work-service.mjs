@@ -542,20 +542,65 @@ test("an invalid NEXT_CHECK soft-falls-back to the default re-check instead of k
 	const row = h.store.get(item.id);
 	assert.equal(row.status, "scheduled", "chain stays alive, no waiting_human");
 	assert.ok(row.next_check_at !== null && row.next_check_at >= h.clock.now() + 55 * 60_000, "default ~1h re-check");
-	assert.match(row.next_check_reason, /无法解析或已过期/);
+	assert.match(row.next_check_reason, /无法解析/);
 	assert.match(row.next_check_reason, /嘎嘎/);
 	assert.match(h.pushes[0].text, /顺延/);
 });
 
-test("empty and past NEXT_CHECK times soft-fall-back too (「空」 branch, expired branch)", async t => {
-	for (const reply of ["[[NEXT_CHECK]] | 只写了原因", "完成今日部分\n[[NEXT_CHECK]]: 2020-01-01 09:00 | 早该查的"]) {
-		const h = fixture(t, { send: () => ({ reply }) });
-		const item = h.create(); h.service.start(); await flush();
-		const row = h.store.get(item.id);
-		assert.equal(row.status, "scheduled", reply);
-		assert.match(row.next_check_reason, /无法解析或已过期/, reply);
-		assert.equal(row.fallback_streak, 1, reply);
-	}
+test("an empty NEXT_CHECK (「空」 branch) still soft-falls-back +1h", async t => {
+	const h = fixture(t, { send: () => ({ reply: "[[NEXT_CHECK]] | 只写了原因" }) });
+	const item = h.create(); h.service.start(); await flush();
+	const row = h.store.get(item.id);
+	assert.equal(row.status, "scheduled");
+	assert.match(row.next_check_reason, /无法解析/);
+	assert.ok(row.next_check_at !== null && row.next_check_at >= h.clock.now() + 55 * 60_000);
+	assert.equal(row.fallback_streak, 1);
+});
+
+test("an EXPIRED declared slot runs once immediately (2026-11-30 ruling), not an hour later", async t => {
+	let calls = 0;
+	const replies = [
+		"完成今日部分\n[[NEXT_CHECK]]: 2020-01-01 09:00 | 早该查的",
+		"补跑完成\n[[NEXT_CHECK]]: 30m | 已回到正常节奏",
+	];
+	const h = fixture(t, { send: () => ({ reply: replies[Math.min(calls++, replies.length - 1)] }) });
+	const item = h.create(); h.service.start(); await flush();
+	// The immediate schedule is LIVE: a second window ran WITHOUT any clock
+	// advance — the only way it could fire is the "run now" re-check.
+	assert.ok(h.sends.length >= 2, "the immediate re-run window actually fired");
+	assert.match(h.pushes[0].text, /已过期，立即补跑一次/, "first push states the immediate re-run");
+	assert.match(h.pushes[0].text, /早该查的/);
+	const row = h.store.get(item.id);
+	// The second window declared a valid 30m from the SAME clock instant —
+	// proving no hour-long penalty ever applied to the expired declaration.
+	assert.equal(row.status, "scheduled");
+	assert.equal(row.next_check_at, h.clock.now() + 30 * 60_000);
+	assert.match(row.next_check_reason, /已回到正常节奏/);
+	assert.equal(row.fallback_streak, 0, "a usable declaration resets the meter");
+});
+
+test("three consecutive EXPIRED declarations escalate with kind-specific copy", async t => {
+	const h = fixture(t, { send: () => ({ reply: "进展\n[[NEXT_CHECK]]: 2020-01-01 09:00 | 卡住" }) });
+	const item = h.create(); h.service.start();
+	for (let i = 0; i < 60 && h.store.get(item.id).status !== "waiting_human"; i++) await flush();
+	const row = h.store.get(item.id);
+	assert.equal(row.status, "waiting_human", "meter still pauses a looping model");
+	assert.match(row.question, /都已过期/);
+	assert.match(row.question, /2020-01-01 09:00/);
+});
+
+test("a TOO-NEAR declaration schedules at the 15-minute floor, healthy meter", async t => {
+	const h = fixture(t, { send: () => ({ reply: "进展正常\n[[NEXT_CHECK]]: 10分钟 | 批次间隔" }) });
+	const item = h.create("scheduled");
+	h.db.prepare("UPDATE work_items SET next_check_at = ? WHERE id = ?").run(h.clock.now(), item.id);
+	h.service.start(); await flush();
+	const row = h.store.get(item.id);
+	assert.equal(row.status, "scheduled");
+	assert.ok(row.next_check_at !== null && row.next_check_at === h.clock.now() + 15 * 60_000, "floor schedule, not +1h");
+	assert.match(row.next_check_reason, /低于最短跟进间隔/);
+	assert.match(row.next_check_reason, /15 分钟/);
+	assert.equal(row.fallback_streak, 0, "a clamped-but-working cadence is not a failure");
+	assert.match(h.pushes[0].text, /最短间隔/);
 });
 
 test("three consecutive unusable NEXT_CHECKs escalate to a human; valid schedule and resume reset the meter", async t => {

@@ -17,7 +17,7 @@ import { allowsSelfScheduling, originLabel, resolveOrigin, type WorkOrigin } fro
  */
 import type { WorkItemRow, WorkItemStore } from "../db/work-item-store.js";
 import type { TurnRecord } from "../context/records.js";
-import { buildWorkWindowPrefix, DEFAULT_NEXT_CHECK_MS, DEFAULT_WINDOW_BUDGET, nextRoutineStreak, parseWindowReply, REMIND_DEFAULT_MS, REMIND_MAX_MS, REMIND_MIN_MS } from "./work.js";
+import { buildWorkWindowPrefix, DEFAULT_NEXT_CHECK_MS, DEFAULT_WINDOW_BUDGET, MIN_NEXT_CHECK_MS, nextRoutineStreak, parseWindowReply, REMIND_DEFAULT_MS, REMIND_MAX_MS, REMIND_MIN_MS } from "./work.js";
 import { hasMiningSecrets } from "./mining.js";
 
 interface WorkSession {
@@ -648,27 +648,58 @@ export class WorkService<Session extends WorkSession> {
 					// system item, so a [[NEXT_CHECK]] declaration is legitimate by
 					// construction — the old suppression gate was transitional.
 					if (decision.nextCheckAt === undefined) {
-						// The model clearly WANTED a follow-up but the declared time was
-						// unparseable or unusable. Halting here killed the whole chain on a
-						// mere format slip (field 2026-10-03: 「今天的执行时间已经过去了，
-						// 没有生成下次执行时间，这个任务是不是就死了」). Soft-fallback
-						// instead: the chain stays alive on the default re-check, the next
-						// window gets another chance to declare a valid time, and the push
-						// surfaces the raw slip so the admin can `update` a proper time.
-						// Three strikes: a model that cannot produce a usable time across
-						// consecutive windows would loop hourly windows + pushes forever
-						// (budget/streak/lock none constrain this). Escalate to a human;
-						// a manual resume resets the meter.
+						// The model clearly WANTED a follow-up but the declaration did not
+						// land as written. Halting here killed the whole chain on a mere
+						// format slip (field 2026-10-03). The three failure kinds get three
+						// different recoveries (field 2026-11-30, the 10分钟-as-1-hour push):
+						//  - past      the slot already went by → the check is still owed;
+						//              run ONCE immediately instead of an hour from now;
+						//  - tooNear   usable intent below the 15-min floor → schedule at
+						//              the floor and say so (never silently, never +1h);
+						//  - unparseable no time at all → default defer (+1h), unchanged.
+						// Escalation meter: three consecutive unusable declarations still
+						// pause for a human regardless of kind; any usable declaration or
+						// a manual resume resets it.
+						const fail = decision.nextCheckFail ?? "unparseable";
 						const fallbackStreak = (active.prevFallback ?? 0) + 1;
-						if (fallbackStreak >= 3) {
+						const raw = (decision.nextCheckRaw ?? "").slice(0, 60);
+						const priorBasis = decision.nextCheckReason ? `；原依据：${decision.nextCheckReason}` : "";
+						if (fallbackStreak >= 3 && fail !== "tooNear") {
+							// tooNear never escalates: the clamped 15-min schedule is a
+							// WORKING cadence honestly reported each push — pausing a
+							// functioning task for wanting 10 minutes would be worse than
+							// the slow-down it complains about. past/unparseable still
+							// escalate: both mean the model's declaration cannot land.
 							store.setFallbackStreak(item.id, fallbackStreak);
-							question = `连续 ${fallbackStreak} 次声明的下次跟进时间都无法解析或已过期（最近一次「${(decision.nextCheckRaw ?? "").slice(0, 60)}」）。请管理员核查任务进展后明确恢复，或用 update 直接指定下次跟进时间。`;
+							question = fail === "past"
+								? `连续 ${fallbackStreak} 次声明的跟进时间都已过期（最近一次「${raw}」）。请管理员核查任务进展后明确恢复，或用 update 直接指定下次跟进时间。`
+								: `连续 ${fallbackStreak} 次声明的下次跟进时间都无法解析（最近一次「${raw || "空"}」）。请管理员核查任务进展后明确恢复，或用 update 直接指定下次跟进时间。`;
 							break;
 						}
 						outcome = "scheduled";
+						if (fail === "past") {
+							// The declared slot is gone but the check is still owed — the
+							// user ruled 2026-11-30: run immediately, not an hour later.
+							// next_check_at = now → listDue picks it up on the next tick.
+							nextCheckAt = this.clock.now();
+							nextReason = `原声明时间「${raw || "空"}」已过期，立即补跑一次${priorBasis}`;
+							nextStreak = 0;
+							store.setFallbackStreak(item.id, fallbackStreak);
+							break;
+						}
+						if (fail === "tooNear") {
+							// A usable declaration below the policy floor: schedule at the
+							// floor. This is a WORKING schedule — feed the cadence meter
+							// like a valid declaration and treat the meter as healthy.
+							nextCheckAt = this.clock.now() + MIN_NEXT_CHECK_MS;
+							nextReason = `原声明间隔「${raw || "空"}」低于最短跟进间隔，已按最短间隔（15 分钟）安排${priorBasis}`;
+							store.setCadence(item.id, MIN_NEXT_CHECK_MS);
+							if ((active.prevFallback ?? 0) > 0) store.setFallbackStreak(item.id, 0);
+							nextStreak = nextRoutineStreak(active.dueAt ?? undefined, active.prevStreak ?? 0, nextCheckAt);
+							break;
+						}
 						nextCheckAt = this.clock.now() + DEFAULT_NEXT_CHECK_MS;
-						const raw = (decision.nextCheckRaw ?? "").slice(0, 60);
-						nextReason = `原声明时间「${raw || "空"}」无法解析或已过期，按默认节奏（1 小时后）顺延${decision.nextCheckReason ? `；原依据：${decision.nextCheckReason}` : ""}`;
+						nextReason = `原声明时间「${raw || "空"}」无法解析，按默认节奏（1 小时后）顺延${priorBasis}`;
 						nextStreak = 0;
 						store.setFallbackStreak(item.id, fallbackStreak);
 						break;
