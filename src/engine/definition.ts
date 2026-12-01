@@ -359,7 +359,7 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 	// Work items: internal notebook + admin-gated management (the tools carry
 	// their own admin checks, same pattern as authorize_scheduled_task).
 	if (options.work) {
-		tools.push(...createWorkTools({
+		const workTools = createWorkTools({
 			workItems: options.work.items,
 			fireItem: options.work.fireItem,
 			mine: options.work.mine,
@@ -373,7 +373,14 @@ export function buildTools(input: ToolSetOptions): AgentTool<any>[] {
 				const killed = stopBackgroundProcesses(options.config, `work:${id}`);
 				if (killed.length > 0) console.log(`[work] cancel reclaim: ${killed.length} background process(es) killed for work:${id}`);
 			},
-		}));
+		});
+		// manage_work is the CURRENT work window's internal notebook, not a
+		// general task-management surface. Hide it from IM/sched:/worker: tool
+		// sets so the model is not offered a tool that can only refuse after it
+		// has already done the work. Use the ORIGINAL transcript id: options
+		// rewrites worker/scheduler tools to their origin chat above.
+		tools.push(...workTools.filter(tool => tool.name !== "manage_work"
+			|| (input.conversationId.startsWith("work:") && input.conversationId.length > "work:".length)));
 	}
 	// Skill authoring is an always-on channel: explicit 技能/Skill intent writes
 	// here, as does the pi-auto-research loop's verified-procedure fixation;

@@ -135,8 +135,18 @@ test("buildAutonomousTurnPrefix teaches the marker protocol on every turn", () =
 		assert.ok(prefix.includes(AUTONOMOUS_DONE_MARK));
 		assert.ok(prefix.includes(AUTONOMOUS_HUMAN_MARK));
 	}
-	assert.ok(first.includes("自主任务模式"), "turn 0 introduces the mode");
+	assert.ok(first.includes("定时任务 · 多轮自主执行模式"), "turn 0 introduces the scheduled-task mode");
 	assert.match(later, /第 6 轮/, "later turns state the round number");
+});
+
+test("scheduled autonomous mode must not be confused with work:<id> notebooks", () => {
+	for (const turn of [0, 1]) {
+		const prefix = buildAutonomousTurnPrefix({ turn, budget: { maxTurns: 20, maxMinutes: 120 } });
+		assert.match(prefix, /定时任务 · 多轮自主执行模式/);
+		assert.match(prefix, /不是\s*manage_work_items.*work:<id>/);
+		assert.match(prefix, /禁止调用\s*manage_work/);
+		assert.match(prefix, /进展、发现和结论写在本轮收尾文本/);
+	}
 });
 
 test("autonomous chain protocol: KB-first on stalls and login expiry (field 2026-10-04)", () => {

@@ -745,9 +745,29 @@ const invalidNotebooks = [
 for (const [label, opts] of invalidNotebooks) {
 	test(`notebook refuses ${label} before mutation`, async () => {
 		const f = notebookFixture(opts);
-		refused(await f.notebook({ action: "set_progress", content: "不得写入" }), f);
+		const result = await f.notebook({ action: "set_progress", content: "不得写入" });
+		refused(result, f);
+		if (label === "source IM conversation" || label === "sched conversation") {
+			assert.match(result.content[0].text, /work:<id>/);
+			assert.match(result.content[0].text, /不要重试/);
+		}
 	});
 }
+
+test("non-work notebook refusals name the correct owner and next step without writes", async () => {
+	const cases = [
+		[`sched:${ID}`, /定时任务执行会话/, /当前任务会话历史/, /收尾文本/],
+		[`worker:${ID}`, /后台 worker/, /收尾文本/, /来源会话接收/],
+		[GROUP, /普通 IM 会话/, /manage_work_items/, /明确任务 id/],
+		["work:", /work:<id>/, /请勿重试/],
+	];
+	for (const [conversationId, ...patterns] of cases) {
+		const f = notebookFixture({ conversationId });
+		const result = await f.notebook({ action: "set_progress", content: "现场已核对" });
+		refused(result, f);
+		for (const pattern of patterns) assert.match(result.content[0].text, pattern);
+	}
+});
 
 test("notebook checks live creator role for every write", async () => {
 	const f = notebookFixture();

@@ -520,10 +520,13 @@ export function turnMemoryPrefix(lines: string[]): string {
 const SCHEDULED_TIME_PREFIX_RE = /^【系统注入的真实执行时间：[^】]*】\s*/;
 const WORK_WINDOW_HEAD_RE = /^【工作窗口(?:开始|继续[^】]*)】/;
 // Autonomous chain scaffold (scheduler/autonomous.ts buildAutonomousTurnPrefix):
-// turn 0 ends with the last protocol line; later turns end with their head.
-// Keep these markers in sync with that builder.
-const AUTONOMOUS_HEAD_RE = /^【自主任务模式】[\s\S]*?不要尝试索要验证码。\s*/;
-const AUTONOMOUS_CONTINUE_RE = /^【自主任务模式 · [^】]*】/;
+// every generated turn ends its protocol block with a blank line, including
+// when optional knowledge rules are disabled. Consume through THAT boundary,
+// never through an optional final rule (review #251). Legacy stored prefixes
+// used the old marker but the same blank-line terminator.
+const AUTONOMOUS_SCAFFOLD_RE = /^【(?:定时任务 · 多轮自主执行模式|自主任务模式)(?: · [^】]*)?】[\s\S]*?\n\n/;
+// Compatibility for an old/truncated continuation that has only its head.
+const AUTONOMOUS_CONTINUE_RE = /^【(?:定时任务 · 多轮自主执行模式|自主任务模式) · [^】]*】/;
 
 /** Strip runner-injected prompt scaffolding from a stored user message so
  * anchors quote the real request/task identity. Work-window turns carry task
@@ -565,7 +568,7 @@ function stripOnePromptLayer(raw: string): string {
 		// the next real user message (or the curated goal).
 		text = at >= 0 ? text.slice(at + TURN_MEMORY_TAIL.length).trim() : "";
 	}
-	if (AUTONOMOUS_HEAD_RE.test(text)) text = text.replace(AUTONOMOUS_HEAD_RE, "").trim();
+	if (AUTONOMOUS_SCAFFOLD_RE.test(text)) text = text.replace(AUTONOMOUS_SCAFFOLD_RE, "").trim();
 	else if (AUTONOMOUS_CONTINUE_RE.test(text)) text = text.replace(AUTONOMOUS_CONTINUE_RE, "").trim();
 	if (WORK_WINDOW_HEAD_RE.test(text)) {
 		// [^\n] (not \s*\S) so an EMPTY goal line doesn't swallow the next
