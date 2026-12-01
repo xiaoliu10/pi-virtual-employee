@@ -235,8 +235,8 @@ export function buildAutonomousTurnPrefix(opts: {
 	const kbLearn = opts.kbLearn !== false;
 	const head =
 		opts.turn === 0
-			? `【自主任务模式】这是一个多轮自主任务：你会连续工作多个回合直到达成目标，期间没有人逐条催你。`
-			: `【自主任务模式 · 第 ${opts.turn + 1} 轮】目标尚未完成，请继续推进（不要重复已完成的工作，从上次停下的地方接着干）。`;
+			? `【定时任务 · 多轮自主执行模式】这是到点触发的定时任务：你会连续工作多个回合直到达成目标，期间没有人逐条催你。`
+			: `【定时任务 · 多轮自主执行模式 · 第 ${opts.turn + 1} 轮】目标尚未完成，请继续推进（不要重复已完成的工作，从上次停下的地方接着干）。`;
 	// Unlimited turns (user ruling 2026-10-13): the model must not invent a turn
 	// ceiling and stop early — only the closing markers or the wall-clock cap end
 	// the task. Explicit positive budgets keep the count wording.
@@ -244,6 +244,7 @@ export function buildAutonomousTurnPrefix(opts: {
 		? `预算：最多 ${opts.budget.maxTurns} 轮 / ${opts.budget.maxMinutes} 分钟，请高效推进，优先完成关键路径。`
 		: `预算：不限制轮数（时长上限 ${opts.budget.maxMinutes} 分钟）：没有「轮数用尽」这回事，不要因为假想轮数将尽而自行停下或草草收尾，是否结束只由收尾标记或时间上限决定；请高效推进，优先完成关键路径。`;
 	const protocol = [
+		`【任务类型边界】这是定时任务（sched: 会话），不是 manage_work_items 管理的 work_items 自主任务（work:<id>）。禁止调用 manage_work：它只是 work:<id> 窗口的内部笔记，在这里没有对应任务可写。进展、发现和结论写在本轮收尾文本，系统会保留当前任务会话历史；不要为记录进展另建或恢复自主任务。`,
 		`回合结束规则（必须遵守）：`,
 		`- 目标已全部完成 → 回复最后一行单独写 ${AUTONOMOUS_DONE_MARK}，并在它上面给出成果总结。`,
 		`- 卡住了必须问人（缺账号/权限/登录态失效等）→ ${kbSearch ? `先用 search_knowledge_base 查一遍（账号密码/地址入口/流程/规则大概率已有沉淀；明显只有人能当场提供的信息如验证码、口头确认可免查，问题里写明为什么没查），` : ""}最后一行单独写 ${AUTONOMOUS_HUMAN_MARK}: 要问的问题${kbSearch ? "，并写明「已查知识库（关键词 X），未找到」及已尝试的办法" : "，写明已尝试的办法"}。链条会暂停等人回复。`,

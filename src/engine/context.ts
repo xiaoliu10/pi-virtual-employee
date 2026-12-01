@@ -516,8 +516,11 @@ const WORK_WINDOW_HEAD_RE = /^【工作窗口(?:开始|继续[^】]*)】/;
 // Autonomous chain scaffold (scheduler/autonomous.ts buildAutonomousTurnPrefix):
 // turn 0 ends with the last protocol line; later turns end with their head.
 // Keep these markers in sync with that builder.
-const AUTONOMOUS_HEAD_RE = /^【自主任务模式】[\s\S]*?不要尝试索要验证码。\s*/;
-const AUTONOMOUS_CONTINUE_RE = /^【自主任务模式 · [^】]*】/;
+// The legacy head ended at the captcha line; the current builder appends
+// knowledge-write-back and immediate-sediment rules after it. Strip through the
+// terminal line for the new marker while retaining the legacy match.
+const AUTONOMOUS_HEAD_RE = /^【定时任务 · 多轮自主执行模式】[\s\S]*?宁可多记不可漏记。\s*|^【自主任务模式】[\s\S]*?不要尝试索要验证码。\s*/;
+const AUTONOMOUS_CONTINUE_RE = /^【(?:自主任务模式|定时任务 · 多轮自主执行模式) · [^】]*】/;
 
 /** Strip runner-injected prompt scaffolding from a stored user message so
  * anchors quote the real request/task identity. Work-window turns carry task

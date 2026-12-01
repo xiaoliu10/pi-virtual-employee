@@ -41,6 +41,23 @@ function verifiedIMActor(actor: ActorContext, conversationId: string): actor is 
 
 /** Defaults never grant unattended work authority; a named admin must still be admin live. */
 
+/** Next step for a stale/direct notebook call outside its owning work window.
+ * Keep the gate closed: the absence of a work:<id> means no unambiguous task
+ * to mutate. The guidance names the surface that DOES own this context. */
+function nonWorkConversationRefusal(conversationId: string): string {
+	const gate = "manage_work 只能在对应自主任务的工作会话（work:<id>）中使用。";
+	if (conversationId.startsWith("sched:")) {
+		return `${gate}\n当前是定时任务执行会话，不是 work_items 自主任务；进展、发现和结论应写在本轮收尾文本，由当前任务会话历史保留。不要重试本工具，也不要为记录进展另建任务；需要自主任务时请管理员在来源 IM 会话用 manage_work_items 创建。`;
+	}
+	if (conversationId.startsWith("worker:")) {
+		return `${gate}\n当前是聊天派生的后台 worker，不是 work:<id> 工作窗口；请把结果写在本轮收尾文本，由来源会话接收。不要重试本工具或借它修改其他任务；需要持续跟进时由管理员在来源 IM 会话安排。`;
+	}
+	if (conversationId.startsWith("dt:") || conversationId.startsWith("feishu:") || conversationId.startsWith("wecom:") || conversationId.startsWith("echo:")) {
+		return `${gate}\n当前是普通 IM 会话，没有对应的 work:<id> 工作窗口。需要查询或管理自主任务时，用 manage_work_items 并明确任务 id；不要用 manage_work 代替任务管理，也不要重试本工具。`;
+	}
+	return `${gate}\n当前会话无法确定要修改的自主任务，请勿重试；请在对应 work:<id> 工作窗口内记录，或由管理员在来源 IM 会话用 manage_work_items 管理任务。`;
+}
+
 function failure(reason: string) {
 	return {
 		content: [{ type: "text" as const, text: `⛔ ${reason}` }],
@@ -191,7 +208,7 @@ export function createWorkTools(deps: {
 		async execute(_toolCallId, params) {
 			const p = params as { action: "set_conditions" | "add_lesson" | "set_progress" | "request_human"; content: string };
 			const itemId = conversationId.startsWith("work:") ? conversationId.slice(5) : "";
-			if (!itemId) return failure("manage_work 只能在对应自主任务的工作会话（work:<id>）中使用。");
+			if (!itemId) return failure(nonWorkConversationRefusal(conversationId));
 			const actor = resolveActor(conversationId);
 			if (!actor || actor.channel !== "scheduler" || actor.chatType !== "single" ||
 				typeof actor.senderId !== "string" || !actor.senderId.trim()) {
