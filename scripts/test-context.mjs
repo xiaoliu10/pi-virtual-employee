@@ -369,7 +369,8 @@ test("stale usage floor must not survive a compaction cut", () => {
 	// After stripping: falls back to char-based estimation (tiny here).
 	const stripped = floored.map(stripStaleUsage);
 	assert.ok(estimateTokensSafe(stripped) < 1000, `expected char-based estimate, got ${estimateTokensSafe(stripped)}`);
-	assert.equal(stripped[0].usage, undefined);
+	assert.equal(stripped[0].usage?.totalTokens, 0, "the stale floor is neutralized with a valid zero Usage, not a deleted field");
+	assert.deepEqual(stripped[0].usage?.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
 
 	// Non-assistant and usage-less messages pass through untouched.
 	const u = user("任务");

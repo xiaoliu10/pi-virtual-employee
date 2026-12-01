@@ -64,7 +64,7 @@ const REHYDRATE_MAX_MESSAGES = 40;
  * (retryAssistantCall classifies them as non-retryable). */
 export const SUMMARIZER_RETRY: RetryPolicy = { enabled: true, maxRetries: 2, baseDelayMs: 1_000 };
 
-const ZERO_USAGE: Usage = {
+export const ZERO_USAGE: Usage = {
 	input: 0,
 	output: 0,
 	cacheRead: 0,
@@ -374,14 +374,20 @@ export function stripDanglingAssistant(messages: AgentMessage[]): number {
  * newest one pins estimateContextTokens to the PRE-compaction size, so the
  * budget gate reads a successfully compacted transcript as still over budget
  * (field 2026-09-18: "compacted 434 turns → summary" yet "~188760 ≥ 188416" —
- * the turn died on a stale floor). Char-based estimation takes over until the
- * next real response writes a fresh record.
+ * the turn died on a stale floor).
+ *
+ * Preserve an all-zero Usage rather than deleting the field. pi-ai 1.5.2's
+ * request-sizing estimator reads `.usage.totalTokens` on a completed assistant
+ * message without checking that usage exists (field 2026-11-30, worker
+ * session: three turns × ten retries, zero HTTP requests, all failed with
+ * "Cannot read properties of undefined (reading 'totalTokens')"). Zero removes
+ * the stale floor while keeping the AssistantMessage shape valid; char-based
+ * estimation takes over until the next real response writes a fresh record.
  */
 export function stripStaleUsage(message: AgentMessage): AgentMessage {
 	if (message.role !== "assistant") return message;
 	if (!(message as { usage?: unknown }).usage) return message;
-	const { usage: _stale, ...rest } = message as AgentMessage & { usage?: unknown };
-	return rest as AgentMessage;
+	return { ...message, usage: { ...ZERO_USAGE } } as AgentMessage;
 }
 
 export function findCompactionCut(messages: AgentMessage[], keepRecentTokens: number): number {
