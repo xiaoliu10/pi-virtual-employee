@@ -50,6 +50,11 @@ import type {
 } from "@earendil-works/pi-ai";
 import type { AgentMessage, StreamFn } from "@earendil-works/pi-agent-core";
 
+const ZERO_USAGE: Usage = {
+	input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
 // Re-exported so callers can name the stream function without a second import.
 export type { StreamFn };
 
@@ -137,7 +142,8 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
  * Calculate total context tokens from usage.
  * Uses the native totalTokens field when available, falls back to computing from components.
  */
-export function calculateContextTokens(usage: Usage): number {
+export function calculateContextTokens(usage: Usage | null | undefined): number {
+	if (!usage) return 0;
 	return usage.totalTokens || usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 }
 
@@ -583,5 +589,9 @@ export async function generateSummaryWithUsage(
 		throw new Error("Summarization attempted to call a tool");
 	}
 	const textContent = contentText(response.content);
-	return { text: textContent, usage: response.usage };
+	// A provider/relay (or a custom streamFn) may return a successful summary with
+	// no usage record. VE's WithUsage/ledger contract requires a complete Usage;
+	// treat an absent record as zero spend instead of letting a later merge read
+	// `.totalTokens` off undefined (same boundary guard as the request path).
+	return { text: textContent, usage: response.usage ?? { ...ZERO_USAGE } };
 }

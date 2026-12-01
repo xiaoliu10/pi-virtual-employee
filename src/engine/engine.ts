@@ -113,7 +113,7 @@ import { createMcpManager, type McpManager } from "./tools/mcp.js";
 import { AcpSessionMcp, type AcpMcpAttachReport } from "../acp/session-mcp.js";
 import { renderSessionDetail } from "./tools/session-detail.js";
 import { normalizeMcpServers } from "../shared/mcp.js";
-import { type CompactOutcome, estimateMessageTokens, estimateTokensSafe, fitToolResultText, FALLBACK_CONTEXT_WINDOW, FINAL_SUMMARY_PROMPT, heartbeatGoalOf, isContextOverflowError, maybeCompact, progressContextSlice, recentAssistantVisibleTexts, rehydrateMessages, stripDanglingAssistant, stripImagesForOverflowRecovery, substantialAnchorOf, SUMMARIZER_RETRY, taskAnchorOf, truncateToFit, usableContextWindow, turnMemoryPrefix } from "./context.js";
+import { type CompactOutcome, estimateMessageTokens, estimateTokensSafe, fitToolResultText, FALLBACK_CONTEXT_WINDOW, FINAL_SUMMARY_PROMPT, heartbeatGoalOf, isContextOverflowError, maybeCompact, progressContextSlice, recentAssistantVisibleTexts, rehydrateMessages, stripDanglingAssistant, stripImagesForOverflowRecovery, substantialAnchorOf, SUMMARIZER_RETRY, taskAnchorOf, truncateToFit, usableContextWindow, turnMemoryPrefix, ZERO_USAGE } from "./context.js";
 // P1 WorkSession wiring (router-worker-core.md §6.4/§11): the CCL ledger owns a
 // work:<id> session's cross-turn context.
 import { buildBundle, recordsToMessages, type ContextBundle } from "../context/bundle.js";
@@ -1205,6 +1205,24 @@ export class EmployeeEngine implements EmployeeRuntime {
 	}
 
 	private readonly rawStreamFn: StreamFn = async (model, context, options) => {
+		// VE's AssistantMessage contract requires a full Usage on EVERY reply,
+		// including restored/error records. pi-ai 1.5.2's request-sizing estimator
+		// reads `.usage.totalTokens` on completed assistant messages without an
+		// existence guard, so one usage-less completed reply used to brick every
+		// subsequent request BEFORE it left for the gateway (field 2026-11-30:
+		// three consecutive turns, ten retries each, zero HTTP requests). Normalize
+		// request-locally (never mutate the live transcript); only MISSING records
+		// are replaced, real usage is passed through by reference. Shape-tolerant:
+		// the real agent-loop passes a Context, scriptable test doubles pass a bare
+		// messages array (the double path must not start throwing — an error here
+		// would walk the transient-retry ladder with real backoff sleeps).
+		const outgoing = Array.isArray(context) ? (context as unknown as AgentMessage[]) : context.messages;
+		if (outgoing.some(message => message.role === "assistant" && !message.usage)) {
+			const patched = outgoing.map(message =>
+				message.role === "assistant" && !message.usage ? { ...message, usage: { ...ZERO_USAGE } } : message);
+			context = (Array.isArray(context) ? patched : { ...context, messages: patched }) as typeof context;
+		}
+
 		// Log the exact model id + endpoint each LLM call uses, so it's auditable
 		// what name is actually sent upstream (vs. what a relay re-routes it to).
 		const incomingTimeout = (options as { timeoutMs?: number }).timeoutMs;
