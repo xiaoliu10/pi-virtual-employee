@@ -667,19 +667,27 @@ test("substantialAnchorOf strips runner-injected scaffolding from the anchor", (
 
 test("substantialAnchorOf strips the autonomous chain scaffold too (turn 0 and continue turns)", () => {
 	// Build the CURRENT prefix from the production builder so a future marker
-	// rename cannot silently disable heartbeat-anchor stripping.
+	// rename or optional protocol line cannot silently disable stripping.
 	const budget = { maxTurns: 30, maxMinutes: 90 };
-	const scaffold = buildAutonomousTurnPrefix({ turn: 0, budget });
+	const request = "对账异常巡检：查询今日对账情况并汇报异常";
 	const timePrefix = "【系统注入的真实执行时间：2026-10-03（周六）16:30:11，北京时间。报告中的日期、「昨天/今天」等时间口径一律以此为准，不要自行猜测日期。】\n\n";
-	const turn0 = user(timePrefix + scaffold + "对账异常巡检：查询今日对账情况并汇报异常");
-	const anchor = substantialAnchorOf([turn0]);
-	assert.match(anchor, /^对账异常巡检/, "turn 0 anchor is the real task");
-	assert.doesNotMatch(anchor, /多轮自主执行模式|任务类型边界|系统注入/);
+	for (const [label, featureFlags] of [
+		["all knowledge features", {}],
+		["knowledge disabled", { kbEnabled: false }],
+		["learning disabled", { kbLearn: false }],
+	]) {
+		const turn0 = user(timePrefix + buildAutonomousTurnPrefix({ turn: 0, budget, ...featureFlags }) + request);
+		const anchor = substantialAnchorOf([turn0]);
+		assert.equal(anchor, request, `${label}: turn 0 anchor is the real task`);
+		assert.doesNotMatch(anchor, /多轮自主执行模式|任务类型边界|系统注入/);
 
-	// Later continue turns carry no task identity → fall through the ack skip
-	// to the turn-0 message instead of quoting the scaffold.
-	const continueTurn = user(buildAutonomousTurnPrefix({ turn: 2, budget }) + "继续。");
-	assert.equal(substantialAnchorOf([continueTurn, turn0]), "对账异常巡检：查询今日对账情况并汇报异常");
+		// Chronological order matters: the latest continue turn must strip to a
+		// pure ack, then fall through to the turn-0 request. Reversing the array
+		// would hit turn 0 first and hide an incomplete continue-strip regression.
+		const continueTurn = user(buildAutonomousTurnPrefix({ turn: 2, budget, ...featureFlags }) + "继续。");
+		assert.equal(stripSyntheticPromptPrefix(continueTurn.content), "继续。", `${label}: the whole continue scaffold is removed`);
+		assert.equal(substantialAnchorOf([turn0, continueTurn]), request, `${label}: a continue turn falls back to the real task`);
+	}
 });
 
 test("legacy autonomous chain markers remain strippable after the rename", () => {
