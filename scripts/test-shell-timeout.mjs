@@ -41,7 +41,8 @@ if (process.argv[2] === "tree") {
 	console.log("descendant started");
 	setTimeout(() => writeFileSync(process.argv[3], "survived"), 2000);
 } else if (process.argv[2] === "flood") {
-	process.stdout.write("中🙂".repeat(80000));
+	const n = Number(process.argv[3] || 80000);
+	process.stdout.write("中🙂".repeat(n));
 	process.stdout.write("stdout finished\\n");
 	process.stderr.write("stderr finished\\n");
 } else {
@@ -290,27 +291,61 @@ test("process sessions remain private to the verified admin, channel and convers
 	assert.equal((await processTool.execute("poll", { action: "poll", sessionId, waitSec: 1 })).details.code, 0);
 });
 
-test("log paging retains the latest output, drains both streams and preserves UTF-8 boundaries", async (t) => {
-	const { background, processTool } = fixture(t);
-	const { details: { sessionId } } = await background("flood");
-	const result = await processTool.execute("poll", { action: "poll", sessionId, waitSec: 3, offset: 0 });
-	assert.equal(result.details.code, 0);
-	assert.equal(result.details.truncated, true);
-	assert.ok(result.details.offset > 0);
-	let page = result;
+/** Page through a finished flood session, returning the reassembled payload.
+ * The page header is EXACTLY four lines (shell.ts sessionResult: 命令/会话/状态/
+ * 日志 nextOffset=…), then a blank line, then the raw payload. Strip by line
+ * count — never by searching for "\n\n": when a page's payload happens to START
+ * with "\n", the first "\n\n" is the header's trailing newline plus that leading
+ * newline, and the slice silently eats the payload's first character. */
+async function drainPages(processTool, sessionId, firstPage) {
+	let page = firstPage;
 	let output = "";
 	do {
-		assert.doesNotMatch(page.content[0].text, /\uFFFD/);
-		const text = page.content[0].text;
-		output += text.slice(text.indexOf("\n\n") + 2);
+		assert.doesNotMatch(page.content[0].text, /\uFFFD/, "UTF-8 boundaries must survive paging");
+		const parts = page.content[0].text.split("\n");
+		assert.match(parts[3], /^日志 nextOffset=/, `page header shape changed: ${page.content[0].text.slice(0, 120)}`);
+		assert.equal(parts[4], "", "header must be followed by the blank separator line");
+		output += parts.slice(5).join("\n");
 		if (!page.details.hasMore) break;
 		const next = await processTool.execute("log", { action: "log", sessionId, offset: page.details.nextOffset });
 		assert.ok(next.details.nextOffset > page.details.nextOffset);
 		page = next;
 	} while (true);
+	assert.equal(page.details.nextOffset, page.details.totalBytes, "paging must reach the exact end");
+	return output;
+}
+
+test("log paging retains the latest output and preserves UTF-8 boundaries under eviction", async (t) => {
+	const { background, processTool } = fixture(t);
+	// 80000 repeats ≈ 560KB > the 256KB retention window: early bytes are evicted.
+	const { details: { sessionId } } = await background("flood");
+	const result = await processTool.execute("poll", { action: "poll", sessionId, waitSec: 3, offset: 0 });
+	assert.equal(result.details.code, 0);
+	assert.equal(result.details.truncated, true);
+	assert.ok(result.details.offset > 0);
+	const output = await drainPages(processTool, sessionId, result);
+	// stdout is ONE ordered pipe: its final marker always sits at the tail of the
+	// retained window. stderr is a SEPARATE pipe whose 16 bytes frequently arrive
+	// FIRST (the big stdout write queues in libuv while the small stderr write
+	// lands immediately) — it is then legitimately evicted by retention. Do not
+	// assert stderr's presence or position here; that contract is pinned by the
+	// small-payload test below where nothing is evicted.
 	assert.ok(output.includes("stdout finished"), `stdout tail missing: ${output.slice(-100)}`);
-	assert.ok(output.includes("stderr finished"), `stderr tail missing: ${output.slice(-100)}`);
-	assert.equal(page.details.nextOffset, page.details.totalBytes);
+	assert.ok(output.endsWith("stdout finished\n") || output.includes("stdout finished\n"), "stdout marker intact");
+});
+
+test("both streams are fully drained when the output fits the retention window", async (t) => {
+	const { background, processTool } = fixture(t);
+	// 20000 repeats ≈ 140KB < 256KB retention: stdout AND stderr both survive
+	// regardless of which pipe's bytes arrive first (arrival order is not
+	// deterministic across two independent pipes).
+	const { details: { sessionId } } = await background("flood 20000");
+	const result = await processTool.execute("poll", { action: "poll", sessionId, waitSec: 3, offset: 0 });
+	assert.equal(result.details.code, 0);
+	assert.equal(result.details.truncated, false, "nothing evicted below the retention window");
+	const output = await drainPages(processTool, sessionId, result);
+	assert.ok(output.includes("stdout finished"), `stdout marker missing: ${output.slice(-100)}`);
+	assert.ok(output.includes("stderr finished"), `stderr marker missing (stream not drained): ${output.slice(-100)}`);
 });
 
 test("background startup failures and nonzero exits remain visible", async (t) => {
