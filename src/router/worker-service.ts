@@ -21,7 +21,7 @@
  */
 import { WorkerTaskStore, type WorkerTaskRow } from "./worker-tasks.js";
 import { looksLikeTask, NARRATION_GUARD_NOTICE } from "../engine/task-planner.js";
-import { isBareContextToken, looksLikeInputRequest } from "../im/triage.js";
+import { isBareContextToken, looksLikeChoiceRequest, looksLikeInputRequest } from "../im/triage.js";
 import { isCancelPhrase } from "../im/commands.js";
 import { stripNotice, SYNTHETIC_FALLBACK_FRAGMENTS_RE } from "../db/history-store.js";
 
@@ -102,6 +102,12 @@ export interface WorkerEngineDeps<Session> {
 	 * Looked up at EXECUTE time (not spawn) so a queued worker sees the chat as
 	 * it is when the work actually starts. */
 	sourceContext?: (sourceConversation: string) => string | null;
+	/** Last ASSISTANT message of a worker's OWN transcript (not the source chat).
+	 * A/B/C choices the worker asks in a later turn live here, not in the
+	 * worker_tasks.result column (which keeps the first-round outcome). Used to
+	 * hand a bare letter answer back to the cold worker that posed the choice.
+	 * Read at inject time so it reflects the current transcript. */
+	workerLastAssistant?: (workerConversationId: string) => string | null;
 	/** Keep-alive window in MINUTES (user ruling 2026-11-11, spay code-handoff
 	 * incident): within this window after the worker's last activity the
 	 * conversation stays sticky — NON-task messages (bare verification codes,
@@ -519,7 +525,24 @@ export class WorkerService<Session> {
 		// foreground path.
 		const inputRequestHandoff = recent.status === "done"
 			&& looksLikeInputRequest(recent.result ?? recent.error ?? "");
-		if (!hot && isBareContextToken(message) && !inputRequestHandoff) {
+		// Choice handoff (field Nova 2026-11-30): the worker posed a lettered
+		// A/B/C question in a LATER transcript turn (the result column still
+		// holds the first-round outcome, so the input-request check misses it).
+		// A bare letter is the answer to THAT question — route it back to the
+		// asking worker at any age; its session rehydrates the full transcript.
+		// Computed only on the cold bare-token path (review P2-4): hot turns and
+		// non-bare messages never consume it, so they pay no transcript lookup.
+		let choiceHandoff = false;
+		if (!hot && isBareContextToken(message) && !inputRequestHandoff
+			&& recent.status === "done" && recent.conversation_id && this.opts.workerLastAssistant) {
+			try {
+				const lastAssistant = this.opts.workerLastAssistant(recent.conversation_id);
+				choiceHandoff = lastAssistant ? looksLikeChoiceRequest(lastAssistant) : false;
+			} catch {
+				choiceHandoff = false; // a lookup failure must keep the old foreground path
+			}
+		}
+		if (!hot && isBareContextToken(message) && !inputRequestHandoff && !choiceHandoff) {
 			return false;
 		}
 		let payload = message;

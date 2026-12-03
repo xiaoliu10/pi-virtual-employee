@@ -17,6 +17,8 @@ import { setConfiguredReportHosts } from "../src/im/credential-egress.js";
 
 /** How soon a crash-recovered work window re-opens: one normal turn later, not a retry storm. */
 const RECOVERED_WORK_DELAY_MS = 60_000;
+/** Rows scanned to find a worker's last assistant turn (the pending A/B/C choice). */
+const WORKER_LAST_ASSISTANT_TAIL = 20;
 import { formatRecoveredNote, planRecoveredDelivery, resolveTaskSourceTarget } from "../src/engine/durable/recovered-delivery.js";
 import { createWorkProgressNotifier, createRunProgressNotifier, resolveWorkProgressTarget } from "../src/scheduler/progress-wiring.js";
 import { createProgressNotifier } from "../src/scheduler/progress-notify.js";
@@ -1919,6 +1921,26 @@ ${tailForProgress(decision.text)}`;
 				return buildSourceContextExcerpt(rows);
 			} catch (err) {
 				console.warn("[worker] source context lookup failed (worker starts with instruction only):", err instanceof Error ? err.message : err);
+				return null;
+			}
+		},
+		// The worker's OWN last assistant turn — where a later-round A/B/C choice
+		// lives (the result column keeps only the first-round outcome). Lets a
+		// bare letter answer re-enter the cold worker that posed the choice.
+		workerLastAssistant: (workerConversationId) => {
+			try {
+				// Bounded tail: the pending choice is the worker's most recent assistant
+				// turn. 20 rows comfortably cover it even with intervening steer lines;
+				// an extreme run of user-only rows simply yields null → safe foreground.
+				const rows = history.listMessagesTail(workerConversationId, WORKER_LAST_ASSISTANT_TAIL);
+				for (let i = rows.length - 1; i >= 0; i -= 1) {
+					if (rows[i].role !== "assistant") continue;
+					const c = rows[i].content;
+					return typeof c === "string" ? c : "";
+				}
+				return null;
+			} catch (err) {
+				console.warn("[worker] last-assistant lookup failed (choice handoff disabled):", err instanceof Error ? err.message : err);
 				return null;
 			}
 		},

@@ -763,6 +763,50 @@ test("beyond the keep-alive window the bare-token gate returns — the foregroun
 	assert.equal(await service.inject("dt:single:m1", "继续", "u1"), true, "「继续」 still continues");
 });
 
+test("cold worker: a bare letter answering its OWN pending A/B/C choice is handed back to it (field Nova 2026-11-30)", async () => {
+	// The worker offered A/B/C in a LATER transcript turn (not the worker_tasks
+	// result column, which keeps the first-round outcome). 8h later — well past
+	// the keep-alive window — the user replied bare 「A」. The old gate bounced it
+	// to a foreground that never saw the list, which answered 「没有待你选择的
+	// 选项」. When the worker's own last assistant message is a lettered choice
+	// question, the bare letter is the answer to THAT ask and reaches the worker
+	// at any age; its session rehydrates the full transcript on open().
+	const choice = "## 下一步（你定）\nA. 逐条尝试修复\nB. 先联系银联侧\nC. 出明细清单\n\n要哪种？";
+	const { h, service } = harness({ service: { workerLastAssistant: (cid) => (cid === "worker:wchoice" ? choice : null) } });
+	const old = Date.now() - 8 * 60 * 60_000; // far beyond the 120min window
+	h.db.prepare(`INSERT INTO worker_tasks (id, instruction, source_conversation, created_by, status, conversation_id, created_at, started_at, finished_at)
+		VALUES ('wchoice', '处理对账异常', 'dt:single:m2', 'u2', 'done', 'worker:wchoice', ?, ?, ?)`).run(old, old, old);
+	assert.equal(await service.inject("dt:single:m2", "A", "u2"), true, "bare A answering the worker's pending choice reaches the worker past the window");
+	assert.equal(await service.inject("dt:single:m2", " b ", "u2"), true, "surrounding whitespace is tolerated");
+	await flush();
+	assert.ok(h.sessions.includes("worker:wchoice"), "the asking worker's own session is reopened (it rehydrates the A/B/C transcript)");
+	assert.ok(h.sends.length >= 1, "the letter is delivered as a turn");
+});
+
+test("cold worker: a bare letter is NOT absorbed when the worker never posed a choice (no false handoff)", async () => {
+	// The handoff must stay narrow: without a pending lettered choice, a cold
+	// worker keeps the old contract and the bare token falls to the foreground.
+	const { h, service } = harness({ service: { workerLastAssistant: () => "报表已生成，共 37 笔。" } });
+	const old = Date.now() - 8 * 60 * 60_000;
+	h.db.prepare(`INSERT INTO worker_tasks (id, instruction, source_conversation, created_by, status, conversation_id, created_at, started_at, finished_at)
+		VALUES ('wnochoice', '统计近一个月异常', 'dt:single:m3', 'u3', 'done', 'worker:wnochoice', ?, ?, ?)`).run(old, old, old);
+	assert.equal(await service.inject("dt:single:m3", "A", "u3"), false, "no pending choice → bare letter stays with the foreground");
+	assert.equal(h.sessions.filter((c) => c === "worker:wnochoice").length, 0, "the cold worker is not reopened");
+});
+
+test("cold worker choice handoff fails safe when the transcript lookup throws or returns nothing", async () => {
+	// Review P2-5: a broken lookup must never reroute the bare letter — the old
+	// foreground contract holds and the worker is not reopened.
+	for (const workerLastAssistant of [() => { throw new Error("db locked"); }, () => null, () => ""]) {
+		const { h, service } = harness({ service: { workerLastAssistant } });
+		const old = Date.now() - 8 * 60 * 60_000;
+		h.db.prepare(`INSERT INTO worker_tasks (id, instruction, source_conversation, created_by, status, conversation_id, created_at, started_at, finished_at)
+			VALUES ('wfail', '处理对账异常', 'dt:single:m4', 'u4', 'done', 'worker:wfail', ?, ?, ?)`).run(old, old, old);
+		assert.equal(await service.inject("dt:single:m4", "A", "u4"), false, `fails safe for ${workerLastAssistant.name || "nullish"}`);
+		assert.equal(h.sessions.filter((c) => c === "worker:wfail").length, 0, "worker not reopened on lookup failure");
+	}
+});
+
 test("keep-alive window slides with the dialogue, and 0 disables it", async () => {
 	let nowMs = 1_000_000_000_000;
 	const { h, service } = harness({ service: {
