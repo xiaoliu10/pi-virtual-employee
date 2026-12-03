@@ -84,7 +84,7 @@ import { AUTH_IPC } from "../src/shared/auth.js";
 import type { AuthLoginState } from "../src/shared/auth.js";
 import { startHttpTransport } from "../src/transport/http.js";
 import type { Server } from "node:http";
-import { setupAutoUpdater, getUpdateState, lastCheckTime, checkNow, downloadNow, quitAndInstall, installNow as installNowUpdate, stopUpdater, setupUnattended, updateCapability, requestUpdateAndInstall, type UpdateState } from "./updater.js";
+import { setupAutoUpdater, getUpdateState, lastCheckTime, checkNow, downloadNow, quitAndInstall, installNow as installNowUpdate, stopUpdater, setupUnattended, updateCapability, requestUpdateAndInstall, setFeedAuthToken, type UpdateState } from "./updater.js";
 import type { UpdateToolStatus } from "../src/engine/tools/update.js";
 import { IMAdapterManager, availableChannels } from "../src/im/manager.js";
 import { setDiagFile } from "../src/im/diag.js";
@@ -2131,6 +2131,9 @@ ${tailForProgress(decision.text)}`;
 		applyAutostart(updated.general.autostart);
 		await im.sync().catch((err) => console.error("[im] sync failed", err));
 		engine.setRequestTimeoutMs((updated.general.requestTimeoutMin || 0) * 60_000);
+		// Private-repo update feed auth: re-apply live so a token change reaches
+		// the next check/download without a restart.
+		setFeedAuthToken(updated.general.updateFeedToken);
 		await engine.invalidate(); // prompt/skill/tool composition may have changed
 		// The MCP server list lives in the same patch: connect/disconnect NOW
 		// instead of waiting for a restart, or the settings page's "保存后自动
@@ -2890,7 +2893,11 @@ ${tailForProgress(decision.text)}`;
 	// Auto-updater hooks the main window so state changes can be pushed to the
 	// renderer. No-op in dev / macOS (packaged Windows-only); setState still
 	// pushes an "idle" so the UI shows the current version without update buttons.
-	if (mainWindow) setupAutoUpdater(mainWindow);
+	if (mainWindow) {
+		setupAutoUpdater(mainWindow);
+		// Private-repo update feed auth: initial token from persisted config.
+		setFeedAuthToken(config.all().general.updateFeedToken);
+	}
 	// Unattended auto-update wiring: re-read config + engine idle on each use
 	// so toggling the setting takes effect without a restart. Legacy tri-state:
 	// boolean true / "full" → full unattended; "download_only" → check+download

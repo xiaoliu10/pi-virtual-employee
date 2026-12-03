@@ -380,6 +380,10 @@ export interface AppConfig {
 		 * map: true → "full", false → "off".
 		 */
 		autoUpdate: boolean | "full" | "download_only" | "off";
+		/** Optional personal access token sent as `Authorization: token <value>`
+		 * when fetching auto-update metadata/installers from a private Gitee repo.
+		 * Empty = anonymous (public repo). */
+		updateFeedToken?: string;
 	};
 	/**
 	 * Computer-use / browser automation. When enabled the employee gets Playwright
@@ -688,7 +692,7 @@ export const DEFAULTS: AppConfig = {
 	identity: { name: "客服小派", role: "虚拟客服", duty: "在线为客户提供专业、礼貌、高效的服务", serviceHours: "7×24h" },
 	im: { enabled: false, channels: [], ack: { enabled: true, text: "👍 收到，正在处理…" } },
 	general: { autostart: false, language: "zh-CN", requestTimeoutMin: 0, longTaskProgressMin: 15, taskProgressMin: 30, turnTimeoutMin: 20, maxToolSteps: 0,
-			progressWatchdog: { enabled: true, stallWindowMs: 300_000, windowSize: 32, softStopAfterWindows: 2, hungRequestCapMs: 600_000 }, taskPlanning: { enabled: true }, chatDispatch: { enabled: true }, workerKeepAliveMin: 120, autoUpdate: true, oneOffRetentionDays: 30, messageRetentionDays: 30, engineKernel: "legacy" as const, piRegistryUrl: "" },
+			progressWatchdog: { enabled: true, stallWindowMs: 300_000, windowSize: 32, softStopAfterWindows: 2, hungRequestCapMs: 600_000 }, taskPlanning: { enabled: true }, chatDispatch: { enabled: true }, workerKeepAliveMin: 120, autoUpdate: true, updateFeedToken: "", oneOffRetentionDays: 30, messageRetentionDays: 30, engineKernel: "legacy" as const, piRegistryUrl: "" },
 	browser: { enabled: false, headless: true, allowedDomains: [], downloadHost: "", useRealProfile: false },
 	computer: DEFAULT_COMPUTER_CONFIG,
 	scheduler: { enabled: true },

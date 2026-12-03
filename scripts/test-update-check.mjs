@@ -44,6 +44,7 @@ class AutoUpdaterStub extends EventEmitter {
 	autoDownload = false;
 	autoInstallOnAppQuit = false;
 	disableWebInstaller = false;
+	requestHeaders = null;
 	async checkForUpdates() {
 		const h = globalThis.__autoUpdaterHarnesses[${harnessKey}];
 		h.calls.push("check");
@@ -307,4 +308,73 @@ test("stopUpdater disarms the in-flight check's retry ladder (review P3)", async
 	const before = callsOf("check");
 	await settle(400);
 	assert.equal(callsOf("check"), before, "no further check may fire after stopUpdater");
+});
+
+test("feed auth: a configured token rides the Authorization header on check and download", async () => {
+	const { updater, harness, autoUpdater, settle } = await makeUpdater({ retryDelayMs: 100_000 });
+	updater.setFeedAuthToken("sekret-feed-token");
+	harness.check = () => {
+		queueMicrotask(() => {
+			autoUpdater.emit("checking-for-update");
+			autoUpdater.emit("update-available", { version: "9.9.9" });
+		});
+		return Promise.resolve();
+	};
+	await updater.checkNow();
+	assert.match(autoUpdater.requestHeaders.authorization, /^token sekret-feed-token$/, "check must carry the private-repo token");
+	await updater.downloadNow();
+	assert.match(autoUpdater.requestHeaders.authorization, /^token sekret-feed-token$/, "download must carry the same token");
+	updater.stopUpdater();
+	await settle(50);
+});
+
+test("feed auth: an empty token clears the header (anonymous fallback)", async () => {
+	const { updater, autoUpdater, settle } = await makeUpdater({ retryDelayMs: 100_000 });
+	updater.setFeedAuthToken("sekret");
+	assert.match(autoUpdater.requestHeaders.authorization, /sekret$/);
+	updater.setFeedAuthToken("");
+	const headers = { ...autoUpdater.requestHeaders };
+	assert.ok(!("authorization" in headers), "clearing must drop the header entirely, not send an empty value");
+	updater.setFeedAuthToken(undefined);
+	assert.ok(!("authorization" in { ...autoUpdater.requestHeaders }), "undefined also clears");
+	updater.stopUpdater();
+	await settle(50);
+});
+
+test("feed auth: a mid-session token change reaches the NEXT check without a restart", async () => {
+	const { updater, harness, autoUpdater, settle } = await makeUpdater({ retryDelayMs: 100_000 });
+	updater.setFeedAuthToken("old-token");
+	harness.check = () => {
+		queueMicrotask(() => {
+			autoUpdater.emit("checking-for-update");
+			autoUpdater.emit("update-not-available");
+		});
+		return Promise.resolve();
+	};
+	await updater.checkNow();
+	assert.match(autoUpdater.requestHeaders.authorization, /old-token$/);
+	updater.setFeedAuthToken("new-token"); // settings-page save path
+	harness.check = () => {
+		queueMicrotask(() => { autoUpdater.emit("checking-for-update"); autoUpdater.emit("update-not-available"); });
+		return Promise.resolve();
+	};
+	await updater.checkNow();
+	assert.match(autoUpdater.requestHeaders.authorization, /new-token$/, "the next check must use the freshly saved token");
+	assert.ok(!/old-token/.test(autoUpdater.requestHeaders.authorization), "the stale token must be fully replaced");
+	updater.stopUpdater();
+	await settle(50);
+});
+
+test("sanitizeUpdateError: gitee 403 HTML walls collapse to one line; token URLs are redacted", async () => {
+	const { updater } = await makeUpdater();
+	const wall = "403 Forbidden ...\n<!DOCTYPE html><html><head><title>您的访问受限 (403)</title></head><body>huge markup</body></html>";
+	const sanitized = updater.sanitizeUpdateError(wall);
+	assert.ok(!sanitized.includes("<!DOCTYPE html>"), "no HTML may reach the log/UI");
+	assert.ok(sanitized.length <= 300, "the wall must collapse to a bounded single line");
+	assert.match(sanitized, /403/);
+	const withToken = "error at https://gitee.com/x/repo/releases/download/latest/latest.yml?noCache=1abc&token=supersecret-value end";
+	const out2 = updater.sanitizeUpdateError(withToken);
+	assert.ok(!out2.includes("supersecret-value"), "token query values must be redacted");
+	assert.match(out2, /token=\*\*\*/);
+	updater.stopUpdater();
 });
