@@ -4,6 +4,18 @@
 
 开源前的内部迭代细节不在此逐一罗列（完整历史见 git log）；以下从开源基线版本开始记录。
 
+## 0.2.248
+
+### English
+
+- Autonomous-task execution conditions now accept up to 8000 characters, aligned with the storage layer as a single source of truth (previously a hard-coded 1000-character tool-layer cap rejected long conditions the row could actually hold). Over-ceiling rewrites still fail explicitly with zero writes; the automatic mining proposal defenses stay unchanged. (#258)
+- Private Gitee update feeds are now supported: an optional update-source token (settings → Software Update) is sent as an Authorization header for update checks and downloads, fixing the 403 Forbidden wall on private-repo feeds. A mid-session token change takes effect on the next check without a restart; Gitee 403 HTML walls in logs and the settings-page error line collapse to one redacted line; manual-download links point at the Gitee release page in private-repo mode; the token never enters logs, exported employee packages, or error messages. Note: reaching this release requires one manual install; later versions can auto-update once the token is configured. (#259)
+
+### 中文
+
+- 自主任务「执行条件」上限放宽到 8000 字，与存储层对齐并收敛为单一事实源（原工具层硬编码 1000 字上限会拒掉行本可容纳的长条件）。超上限的改写仍明确报错且零写入；自动挖掘提案防线不变。（#258）
+- 支持私有 Gitee 更新源：设置 → 软件更新新增可选「更新源令牌」，检查与下载更新时携带 Authorization 头，根治私有仓 403 报错。令牌保存后下次检查即生效，无需重启；Gitee 403 HTML 墙在日志与设置页错误行中折叠为单行脱敏提示；私有仓模式下手动下载链接指向 Gitee release 页面；令牌不进日志、导出包与错误消息。注意：到达本版本需手动安装一次；配置令牌后后续版本即可应用内自动更新。（#259）
+
 ## 0.2.247
 
 ### English
