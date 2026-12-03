@@ -25,7 +25,7 @@ await build({
 	stdin: { contents: `export * from "./src/im/triage.ts";`, resolveDir: root, loader: "ts" },
 	outfile: bundle, bundle: true, platform: "node", format: "esm", packages: "external", logLevel: "silent",
 });
-const { triageMessage, countPlanSteps, isQuestion, hasLongRunningVerb, isForegroundEscape, FOREGROUND_ESCAPE_HINT, isDeepTask, isBareContextToken, looksLikeInputRequest } = await import(pathToFileURL(bundle).href);
+const { triageMessage, countPlanSteps, isQuestion, hasLongRunningVerb, isForegroundEscape, FOREGROUND_ESCAPE_HINT, isDeepTask, isBareContextToken, looksLikeInputRequest, looksLikeChoiceRequest } = await import(pathToFileURL(bundle).href);
 
 const configBundle = join(outDir, "config.mjs");
 await build({
@@ -388,4 +388,33 @@ test("looksLikeInputRequest: tail-anchored — ask survives in long reports, mid
 	assert.equal(looksLikeInputRequest(pad + "下一步需要登录复核，请把手机收到的验证码发给我。"), true, "tail ask in a long report");
 	// A mid-report ask followed by a long completion tail does NOT capture.
 	assert.equal(looksLikeInputRequest("中途请提供工号核验。" + pad + "全部完成，报表已生成。"), false, "stale mid-report ask");
+});
+
+test("looksLikeChoiceRequest: a worker asking the user to pick among lettered options matches (field Nova A/B/C)", () => {
+	// Field 2026-11-30 Nova group: the worker listed A/B/C and ended 「要哪种？」;
+	// the user's bare 「A」 was bounced to a foreground that never saw the list.
+	const field = "对，就是 A/B/C，你回个字母我就直接做，不用再确认别的：\n\n- **A** 逐条试修 70 条（获取文件→下载验证→有文件的才重新对账）\n- **B** 先联系银联侧补对账文件，补齐后统一重新对账（我推荐，治本）\n- **C** 我出 70 条逐日明细文档，你们内部跟进\n\n选哪个？";
+	assert.equal(looksLikeChoiceRequest(field), true);
+	const variant = "## 下一步（你定）\nA. 逐条尝试修复\nB. 先联系银联侧\nC. 出明细清单\n\n要哪种？";
+	assert.equal(looksLikeChoiceRequest(variant), true);
+	// A single option is not a choice between alternatives.
+	assert.equal(looksLikeChoiceRequest("方案 A 已开始执行，请等待结果。"), false, "a lone lettered line is not a multi-option question");
+	// A completion report that merely mentions option letters does not match.
+	assert.equal(looksLikeChoiceRequest("已按 A 方案处理完 27/70，剩下的在后台继续跑。"), false, "past-tense narration is not a pending choice");
+	assert.equal(looksLikeChoiceRequest("报表已生成，共 37 笔。"), false, "no lettered options");
+	assert.equal(looksLikeChoiceRequest(""), false, "empty text");
+});
+
+test("looksLikeChoiceRequest: digit / lowercase / full-width option shapes and false-positive guards", () => {
+	// Digit options are the same field shape with a different marker (review P2-1).
+	assert.equal(looksLikeChoiceRequest("请选择处理方式：\n1. 逐条试修\n2. 联系银联\n3. 出明细\n\n选哪个？"), true, "digit options");
+	assert.equal(looksLikeChoiceRequest("a. 先查\nb. 再改\n怎么选？"), true, "lowercase letters");
+	assert.equal(looksLikeChoiceRequest("Ａ．方案一\nＢ．方案二\n\n要哪种？"), true, "full-width letters/punctuation normalize");
+	assert.equal(looksLikeChoiceRequest("- **A** 做这个\n- **B** 做那个\n你的选择？"), true, "markdown list with bold markers");
+	// False-positive guards: ordinary prose must not impersonate a choice.
+	assert.equal(looksLikeChoiceRequest("A. Smith 提交了报表，B. Lee 复核完毕。请选择合适的归档批次。"), false, "single inline option line is not a multi-line choice");
+	assert.equal(looksLikeChoiceRequest("## A. 背景\n## B. 结论\n报表已生成。"), false, "headings without a choice ask");
+	assert.equal(looksLikeChoiceRequest("A. 先查\nB. 再改\n我已经处理完了。"), false, "option lines but no pending ask (past-tense closing)");
+	// Inline (single-line) lists are intentionally unsupported (line-anchored grammar).
+	assert.equal(looksLikeChoiceRequest("A. 报告 B. 日志 C. 明细 选哪个？"), false, "single-line inline list is not detected by design");
 });

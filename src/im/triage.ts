@@ -198,6 +198,47 @@ export function looksLikeInputRequest(text: string): boolean {
 	return INPUT_REQUEST_RE.test(tail);
 }
 
+/** Option markers a choice list uses. Accepts the shapes the worker actually
+ * emits: `A.` / `A、` / `(A)` / `A)` / `**A**` / `- **A**` and the digit forms
+ * `1.` / `(2)` / `**3**`, each at the start of a line (after an optional list
+ * marker/whitespace). Anchored so mid-prose words cannot impersonate a list.
+ * Full-width letters/digits/punctuation are normalized before matching. */
+const CHOICE_OPTION_RE = /(?:^|[\n\r])\s*(?:[-*+]\s*)?[*_]{0,2}\(?[A-Za-z1-9][)）.、:：][*_]{0,2}|(?:^|[\n\r])\s*(?:[-*+]\s*)?[*_]{1,2}[A-Za-z1-9][*_]{1,2}/gm;
+/** Tail wording that signals the user is expected to pick one of the options. */
+const CHOICE_ASK_RE = /(选哪个|选哪[个种一]|要哪种|要哪个|回[个复]?字母|请选择|选择(?:哪个|哪一项|一项|哪个项)?|你的选择|怎么选|选一下|[A-Za-z1-9]\s*还是\s*[A-Za-z1-9]|回复?\s*[A-Za-z1-9]|回\s*[A-Za-z1-9])/;
+
+/** Normalize full-width letters/digits/punctuation so Ａ．/（A）/１、 match the
+ * ASCII option grammar. Kept local: only the choice detector needs it. */
+function normalizeChoiceText(text: string): string {
+	return text.replace(/[Ａ-Ｚａ-ｚ０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+		.replace(/[．。]/g, ".")
+		.replace(/[（]/g, "(")
+		.replace(/[）]/g, ")")
+		.replace(/[、]/g, "、");
+}
+
+/** True when the worker's last delivery poses a MULTI-option choice and asks
+ * the user to pick by letter or digit (field Nova 2026-11-30: it listed A/B/C
+ * and ended 「要哪种？」). Narrow by construction — a bare 「A」 must only be
+ * re-routed to a cold worker when that worker is genuinely waiting on a
+ * choice answer: at least TWO distinct option lines AND a choice ask in the
+ * tail. A lone option line or past-tense narration never matches. Inline
+ * (single-line) option lists are intentionally NOT detected: the line-anchored
+ * grammar is what keeps ordinary prose from impersonating a choice. */
+export function looksLikeChoiceRequest(text: string): boolean {
+	const raw = (text ?? "").trim();
+	if (!raw) return false;
+	const t = normalizeChoiceText(raw);
+	const distinct = new Set(
+		(t.match(CHOICE_OPTION_RE) ?? [])
+			.map((m) => m.replace(/^\s*(?:[-*+]\s*)?/, "").match(/[A-Za-z1-9]/)?.[0])
+			.filter(Boolean) as string[],
+	);
+	if (distinct.size < 2) return false;
+	const tail = t.length > 200 ? t.slice(-200) : t;
+	return CHOICE_ASK_RE.test(tail);
+}
+
 /** Does the message ask a question (which must never go to the background)? */
 export function isQuestion(text: string): boolean {
 	const t = (text ?? "").trim();
