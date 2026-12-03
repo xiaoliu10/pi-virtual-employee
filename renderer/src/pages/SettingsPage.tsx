@@ -1737,7 +1737,8 @@ X-VE-Secret: <接入密钥>
 												const u = updater.state;
 												const busy = u?.phase === "checking" || u?.phase === "downloading";
 												return (
-													<div className="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm">
+													<div className="space-y-3">
+														<div className="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm">
 														<div className="flex items-center justify-between gap-3">
 															<div className="min-w-0">
 																<div className="flex items-center gap-2 text-sm font-medium text-slate-800">
@@ -1793,6 +1794,15 @@ X-VE-Secret: <接入密钥>
 																)}
 															</div>
 														</div>
+														</div>
+														{draft && (
+															<div className="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm">
+																<Field label="私有仓库更新源令牌（可选）" hint="更新源是私有 Gitee 仓库时必填：填入有该仓库读取权限的个人访问令牌，检查与下载更新会携带 Authorization 头；公开仓库或手动升级则留空。令牌只保存在本机配置中，不进日志与导出包。">
+																<input type="password" value={draft.general.updateFeedToken ?? ""} onChange={(e) => setGeneral({ updateFeedToken: e.target.value })} placeholder="gitee 个人访问令牌（公开仓库留空）" className={inputCls + " font-mono"} />
+															</Field>
+															<div className="mt-1 text-xs text-amber-700/80">保存后下一次「检查更新」即生效，无需重启；403 报错通常意味着令牌缺失、过期或无该私有仓权限。</div>
+														</div>
+														)}
 													</div>
 												);
 											})()}

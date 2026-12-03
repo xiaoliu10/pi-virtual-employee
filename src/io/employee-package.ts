@@ -71,7 +71,7 @@ const COLUMNS: Record<string, readonly string[]> = {
 	kb_gaps: ["id", "query", "count", "last_seen", "created_at"],
 };
 
-const SECRET_KEYS = /^(apiKey|appSecret|apiSecret|secret|token)$/i;
+const SECRET_KEYS = /^(apiKey|appSecret|apiSecret|secret|token|updateFeedToken)$/i;
 
 // ───────────────────────── build (export) ─────────────────────────
 

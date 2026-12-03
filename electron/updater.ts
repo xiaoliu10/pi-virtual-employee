@@ -314,10 +314,45 @@ function updaterLogPath(): string {
 	return join(app.getPath("userData"), UPDATE_LOG_DIR, UPDATE_LOG_FILE);
 }
 
+/** Redact token values and Gitee 403 HTML walls out of anything that reaches
+ * logs or the settings-page error line. */
+export function sanitizeUpdateError(text: string): string {
+	let out = text;
+	// Gitee rejects anonymous private-repo asset GETs with a full HTML wall; keep
+	// only the head so the settings page shows one line, not 10KB of markup.
+	if (/<!doctype html>/i.test(out)) {
+		const head = out.slice(0, out.toLowerCase().indexOf("<!doctype html>")).trim();
+		out = `${head || "HTTP 403"}（更新源返回了 403 页面：私有仓库需要配置更新源令牌，或仓库仍匿名不可读）`.slice(0, 300);
+		return out;
+	}
+	// Strip any token-shaped assignment (e.g. `?token=…` or `access_token=…`).
+	out = out.replace(/([?&](?:access_)?token=)[^\s&"']+/gi, "$1***");
+	return out.slice(0, 500);
+}
+
+/** Re-apply the Authorization header on the updater from the given token
+ * (empty clears it). Called at startup, on config save, and before every
+ * check/download so a mid-session change takes effect without a restart. */
+export function applyFeedAuth(token: string | undefined): void {
+	const value = (token ?? "").trim();
+	const current = autoUpdater.requestHeaders?.["authorization"];
+	if (!value && !current) return;
+	if (value && current === `token ${value}`) return; // idempotent: no re-log spam on every 6h check
+	if (value) {
+		autoUpdater.requestHeaders = { ...autoUpdater.requestHeaders, authorization: `token ${value}` };
+		log("INFO", "update feed authorization header set (private repo mode)");
+	} else {
+		const rest = { ...autoUpdater.requestHeaders };
+		delete rest.authorization;
+		autoUpdater.requestHeaders = rest;
+		log("INFO", "update feed authorization header cleared (anonymous mode)");
+	}
+}
+
 /** Persist updater logs — packaged headless deployments have no visible console. */
 function log(level: "INFO" | "WARN" | "ERROR", message: unknown): void {
 	const text = typeof message === "string" ? message : String(message);
-	const line = `[${new Date().toISOString()}] [${level}] ${text}`;
+	const line = `[${new Date().toISOString()}] [${level}] ${sanitizeUpdateError(text)}`;
 	if (level === "ERROR") console.error(line);
 	else if (level === "WARN") console.warn(line);
 	else console.log(line);
@@ -338,6 +373,15 @@ const fileLogger = {
 
 /** Downloaded installer captured from update-downloaded for the watchdog. */
 let downloadedInstallerPath: string | undefined;
+/** Current private-repo feed token (config-driven). Empty = anonymous. */
+let feedAuthToken = "";
+
+/** Set/clear the feed token live. Wired from config:set in main; applied
+ * immediately on the next check/download without a restart. */
+export function setFeedAuthToken(token: string | undefined): void {
+	feedAuthToken = (token ?? "").trim();
+	applyFeedAuth(feedAuthToken);
+}
 /** Awaitable cleanup injected by main: browser, IM and local HTTP server. */
 let prepareToInstall: (() => Promise<void>) | null = null;
 
@@ -463,8 +507,11 @@ function coerceNotes(notes: unknown): string | undefined {
 	return undefined;
 }
 
-/** Manual-download URL for the given version (fallback when auto-download fails). */
+/** Manual-download URL for the given version (fallback when auto-download fails).
+ * A browser cannot carry our Authorization header, so a private-repo asset URL
+ * would 403 — point at the Gitee Release page instead (login → download). */
 function manualUrl(version: string): string {
+	if (feedAuthToken) return "https://gitee.com/xiaoliu10/pi-virtual-employee/releases/tag/" + (version ? "v" + version : "latest");
 	return `${UPDATE_FEED}/Pi-Virtual-Employee-Setup-${version}-x64.exe`;
 }
 
@@ -644,7 +691,7 @@ function wireEvents(): void {
 		checking = false;
 		downloading = false;
 		endDrain?.();
-		setState({ phase: "error", currentVersion: app.getVersion(), message });
+		setState({ phase: "error", currentVersion: app.getVersion(), message: sanitizeUpdateError(message) });
 		const wasDownloadAttempt = downloadInFlight;
 		downloadInFlight = false;
 		const decision = wasDownloadAttempt
@@ -1436,7 +1483,7 @@ export function quitAndInstall(): void {	if (!enabled() || installing) return;
 			// runs after we die, and its failure must be counted at next startup
 			// (subagent review P1-3).
 			dropPendingMarkerForAbort(handoverArmed);
-			setState({ phase: "error", currentVersion: app.getVersion(), message: `安装失败：${message}` });
+			setState({ phase: "error", currentVersion: app.getVersion(), message: sanitizeUpdateError(`安装失败：${message}`) });
 		}
 	})();
 }
@@ -1486,6 +1533,7 @@ export async function checkNow(): Promise<UpdateState> {
 	// flag can, because A's finally clears only A's flag.
 	let windowAlive = true;
 	try {
+		applyFeedAuth(feedAuthToken);
 		await new Promise<void>((resolve, reject) => {
 			const timer = setTimeout(() => {
 				if (updaterStopped) return; // will-quit: nobody is listening anymore
@@ -1509,7 +1557,7 @@ export async function checkNow(): Promise<UpdateState> {
 		});
 		feedRetryStreak = 0;
 	} catch (err) {
-		const message = (err as Error).message || String(err);
+		const message = sanitizeUpdateError((err as Error).message || String(err));
 		setState({ phase: "error", currentVersion: app.getVersion(), message });
 		// Transient feed failure (publish-window 404, Gitee/CDN hiccup, or the
 		// deadline above)? Retry after a short delay instead of waiting out the
@@ -1555,6 +1603,7 @@ export async function downloadNow(): Promise<UpdateState> {
 	downloading = true;
 	downloadInFlight = true;
 	try {
+		applyFeedAuth(feedAuthToken);
 		await autoUpdater.downloadUpdate();
 	} catch {
 		// electron-updater emits "error" synchronously BEFORE rejecting this promise
@@ -1727,6 +1776,7 @@ export function setupAutoUpdater(win: BrowserWindow): void {
 	// what actually worked here anyway.
 	autoUpdater.disableWebInstaller = true;
 	autoUpdater.logger = fileLogger;
+	applyFeedAuth(feedAuthToken);
 	try {
 		autoUpdater.setFeedURL({ provider: "generic", url: UPDATE_FEED });
 	} catch (err) {
