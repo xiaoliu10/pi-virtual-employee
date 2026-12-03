@@ -571,7 +571,7 @@ for (const [label, params] of [
 	["oversized title", { title: "长".repeat(81) }],
 	["empty goal", { goal: "" }],
 	["oversized goal", { goal: "长".repeat(2001) }],
-	["oversized conditions", { conditions: "长".repeat(1001) }],
+	["oversized conditions", { conditions: "长".repeat(8001) }],
 	["nontext title", { title: 42 }],
 ]) {
 	test(`confirm refuses ${label} with zero writes and no queueing`, async () => {
@@ -582,6 +582,29 @@ for (const [label, params] of [
 		assert.match(result.content[0].text, /不能为空|不能超过|必须是文本/);
 	});
 }
+
+test("conditions accept long text up to the 8000-char ceiling, including via append", async () => {
+	const f = fixture({ rows: [row({ status: "scheduled", conditions: "初始条件。" })] });
+	const update = (fields) => f.items({ action: "update", id: ID, ...fields });
+	// A long value that the old 1000-char tool cap rejected now writes through (field Nova 2026-12-03).
+	const longConditions = "条".repeat(8000);
+	const full = await update({ conditions: longConditions });
+	assert.equal(full.details.ok, true, "an 8000-char replacement is accepted");
+	assert.equal(f.rows.get(ID).conditions.length, 8000);
+	const before = f.writes.length;
+	const over = await update({ conditions: "条".repeat(8001) });
+	assert.equal(over.details.ok, false);
+	assert.match(over.content[0].text, /不能超过/);
+	assert.equal(f.writes.length, before, "over-ceiling refusal writes nothing (all-or-nothing)");
+	// appendConditions keeps prior text; only the JOINED total is ceiling-checked.
+	const f2 = fixture({ rows: [row({ status: "scheduled", conditions: "旧".repeat(7000) })] });
+	const appended = await f2.items({ action: "update", id: ID, appendConditions: "新".repeat(999) });
+	assert.equal(appended.details.ok, true, "7000 + newline + 999 = 8000 total fits the ceiling");
+	assert.equal(f2.rows.get(ID).conditions.length, 8000);
+	const overflow = await f2.items({ action: "update", id: ID, appendConditions: "x".repeat(10) });
+	assert.equal(overflow.details.ok, false, "pushing the joined total past 8000 is refused, not truncated");
+	assert.match(overflow.content[0].text, /不能超过/);
+});
 
 test("update reschedules a waiting_human item and rewrites conditions without an explicit confirmation phrase", async () => {
 	const f = fixture({
@@ -657,7 +680,7 @@ test("chat edits retain old cadence and scheduled time across append and replace
 	assert.equal((await update({appendConditions: note})).details.ok, true);
 	assert.equal(f.rows.get(ID).conditions, full + "\n" + note);
 	assert.equal(f.rows.get(ID).next_check_at, next);
-	for (const fields of [{conditions: full + "每20分钟复查"}, {appendConditions: "每10分钟执行一次"}, {repeatMinutes: 10, goal: "覆盖目标"}, {conditions: "A", appendConditions: "B"}, {appendConditions: " "}, {appendConditions: "长".repeat(1000)}]) {
+	for (const fields of [{conditions: full + "每20分钟复查"}, {appendConditions: "每10分钟执行一次"}, {repeatMinutes: 10, goal: "覆盖目标"}, {conditions: "A", appendConditions: "B"}, {appendConditions: " "}, {appendConditions: "长".repeat(8001)}]) {
 		const before = f.writes.length;
 		assert.equal((await update(fields)).details.ok, false);
 		assert.equal(f.writes.length, before);

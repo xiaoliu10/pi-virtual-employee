@@ -3,6 +3,12 @@ import { randomUUID } from "node:crypto";
 import type { DB } from "./sqlite.js";
 import type { WorkItemStatus } from "../scheduler/work.js";
 
+/** Storage ceiling for the free-text notebook fields (goal/conditions/progress).
+ * Single source of truth: tool-layer validation imports this instead of keeping
+ * its own smaller cap, so the user-facing limit can never drift below what the
+ * row actually stores. */
+export const WORK_FIELD_MAX_CHARS = 8000;
+
 export interface WorkItemRow {
 	id: string;
 	title: string;
@@ -285,7 +291,7 @@ export class WorkItemStore {
 	setField(id: string, field: "title" | "goal" | "conditions" | "progress" | "set_conditions" | "set_progress", value: string): WorkItemRow | undefined {
 		const column = field === "set_conditions" ? "conditions" : field === "set_progress" ? "progress" : field;
 		if (column !== "title" && column !== "goal" && column !== "conditions" && column !== "progress") return undefined;
-		this.db.prepare(`UPDATE work_items SET ${column} = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'cancelled')`).run(value.slice(0, 8000), Date.now(), id);
+		this.db.prepare(`UPDATE work_items SET ${column} = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'cancelled')`).run(value.slice(0, WORK_FIELD_MAX_CHARS), Date.now(), id);
 		return this.get(id);
 	}
 

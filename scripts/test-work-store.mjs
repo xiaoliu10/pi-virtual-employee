@@ -11,7 +11,7 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const tmp = await mkdtemp(join(root, "node_modules/.work-store-test-"));
 after(() => rm(tmp, { recursive: true, force: true }));
 await build({ entryPoints: [join(root, "src/db/work-item-store.ts")], outfile: join(tmp, "store.mjs"), bundle: true, platform: "node", format: "esm", packages: "external" });
-const { WorkItemStore } = await import(pathToFileURL(join(tmp, "store.mjs")));
+const { WorkItemStore, WORK_FIELD_MAX_CHARS } = await import(pathToFileURL(join(tmp, "store.mjs")));
 const schema = (await readFile(join(root, "src/db/sqlite.ts"), "utf8")).match(/CREATE TABLE IF NOT EXISTS work_items \([\s\S]*?\);/)[0];
 function fixture(t) {
 	const db = new DatabaseSync(":memory:");
@@ -225,6 +225,15 @@ test("pause refuses proposed and terminal states", t => {
 		assert.equal(store.pause(item.id), undefined);
 		assert.equal(store.get(item.id).status, status);
 	}
+});
+
+test("setField clamps free-text notebook fields to the shared storage ceiling", t => {
+	const { store } = fixture(t);
+	const item = create(store, "working");
+	const exact = "条".repeat(WORK_FIELD_MAX_CHARS);
+	assert.equal(store.setField(item.id, "conditions", exact).conditions.length, WORK_FIELD_MAX_CHARS, "exactly at the ceiling is kept whole");
+	const over = "条".repeat(WORK_FIELD_MAX_CHARS + 1);
+	assert.equal(store.setField(item.id, "conditions", over).conditions.length, WORK_FIELD_MAX_CHARS, "the DB row is the hard backstop and clamps, never errors");
 });
 
 test("setField accepts admin rewrites of title/goal but never terminal rows", t => {
