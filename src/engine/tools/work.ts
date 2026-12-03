@@ -2,6 +2,7 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { bool, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import type { WorkItemStore } from "../../db/work-item-store.js";
+import { WORK_FIELD_MAX_CHARS } from "../../db/work-item-store.js";
 import type { ConfigStore } from "../../db/config-store.js";
 import { isExplicitConfirmation, type ActorContext } from "./admin.js";
 import { isDeclaredAdmin, isOwner } from "../../security/permissions.js";
@@ -68,7 +69,10 @@ function failure(reason: string) {
 const REWRITE_FIELDS = [
 	{ key: "title", label: "标题", limit: 80 },
 	{ key: "goal", label: "目标", limit: 2000 },
-	{ key: "conditions", label: "执行条件", limit: 1000 },
+	// Aligned with the DB storage ceiling (single source WORK_FIELD_MAX_CHARS):
+	// a 1000-char tool cap below the 8000-char row silently rejected long autonomous-task
+	// conditions the field was built to hold (field Nova 2026-12-03).
+	{ key: "conditions", label: "执行条件", limit: WORK_FIELD_MAX_CHARS },
 ] as const;
 
 type Rewrite = { field: "title" | "goal" | "conditions"; label: string; value: string };
@@ -296,8 +300,8 @@ export function createWorkTools(deps: {
 			answer: opt(str({ description: "resume 时对暂停问题的答复，先持久化再排队执行" })),
 			title: opt(str({ description: "confirm/update 时按管理员要求改写的标题（≤80 字）；不修改则省略" })),
 			goal: opt(str({ description: "confirm/update 时按管理员要求改写的目标（≤2000 字）；不修改则省略" })),
-			conditions: opt(str({ description: "confirm/update 时按管理员要求改写的执行条件（≤1000 字）；不修改则省略" })),
-			appendConditions: opt(str({ description: "update 时追加执行条件，与 conditions 互斥。保留已有条件，合计最多 1000 字。" })),
+			conditions: opt(str({ description: `confirm/update 时按管理员要求改写的执行条件（≤${WORK_FIELD_MAX_CHARS} 字）；不修改则省略` })),
+			appendConditions: opt(str({ description: `update 时追加执行条件，与 conditions 互斥。保留已有条件，合计最多 ${WORK_FIELD_MAX_CHARS} 字。` })),
 			repeatMinutes: opt(num({ description: "用户要求长期固定间隔时填写其分钟数，工具会校验当前自主任务支持的调度方式。" })),
 			nextCheck: opt(str({ description: "update 时改约下次跟进时间，如「30m」「明天09:40」（距现在至少 15 分钟）；仅排队/等待人工/已计划状态可改" })),
 			reason: opt(str({ description: "update 时为改期写明依据（随 nextCheck 保存）；pause 时为暂停原因" })),
@@ -397,7 +401,7 @@ export function createWorkTools(deps: {
 						createdBy: chainBy,
 						createdChannel: chainChannel,
 					});
-					if (p.conditions?.trim()) workItems.setField(created.id, "conditions", p.conditions.trim().slice(0, 1000));
+					if (p.conditions?.trim()) workItems.setField(created.id, "conditions", p.conditions.trim().slice(0, WORK_FIELD_MAX_CHARS));
 					const fired = fireItem(created.id);
 					return {
 						content: [{ type: "text", text: `✅ 已派生一次性任务「${created.title}」${fired ? "，已开工" : "，已入队，稍后自动开工"}。它是一次性任务（完成即终结，不会自动续期）；本后台任务不能创建定时或常驻自主任务。` }],
@@ -456,7 +460,7 @@ export function createWorkTools(deps: {
 					createdChannel: actor.channel,
 					resident: p.resident === true,
 				});
-				if (p.conditions?.trim()) workItems.setField(created.id, "conditions", p.conditions.trim().slice(0, 1000));
+				if (p.conditions?.trim()) workItems.setField(created.id, "conditions", p.conditions.trim().slice(0, WORK_FIELD_MAX_CHARS));
 				const fired = fireItem(created.id);
 				return {
 					content: [{ type: "text", text: `✅ 已创建自主任务「${created.title}」${fired ? "，已开工" : "，已入队，稍后自动开工"}。这是自主任务（员工自己决定观察点与节奏，卡住会暂停等人），不是定时任务；进展会推送到本来源会话。${p.resident === true ? "\n性质：常驻巡检——没有「全部完成」的一天，每轮以 NEXT_CHECK 顺延；如需结束由管理员 cancel。" : ""}` }],
