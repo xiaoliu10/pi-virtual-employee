@@ -90,10 +90,10 @@ test("every way a relay words 'too long' is recognised", () => {
 	];
 	for (const text of samples) assert.equal(isContextOverflowError(text), true, `must recognise: ${text}`);
 	// Only the byte flavour carries a byte ledger; token-worded overflows do not.
-	for (const text of ['413: {"message":"Request body is too large","code":"FST_ERR_CTP_BODY_TOO_LARGE"}', "Request body is too large", "payload too large", "HTTP/1.1 413", "Request Body Too Large", "status=413"]) {
+	for (const text of ['413: {"message":"Request body is too large","code":"FST_ERR_CTP_BODY_TOO_LARGE"}', "Request body is too large", "payload too large", "HTTP/1.1 413", "Request Body Too Large", "status=413", "(413)", "request failed\n413"])  {
 		assert.equal(isRequestBodyTooLarge(text), true, `byte flavour must be recognised: ${text}`);
 	}
-	for (const text of ["maximum context length is 204800 tokens", "ECONNRESET", "order-413-ready", "/reports/413/", "build_413_x", "error 1413 too large", "task 4130", "Connection error: ECONNREFUSED example.com:413", '401: {"message":"API key 413 expired"}']) {
+	for (const text of ["maximum context length is 204800 tokens", "ECONNRESET", "order-413-ready", "/reports/413/", "build_413_x", "error 1413 too large", "task 4130", "Connection error: ECONNREFUSED example.com:413", '401: {"message":"API key 413 expired"}', "API key 413 expired", "visit /reports/413/now", "port 4130 closed"]) {
 		assert.equal(isRequestBodyTooLarge(text), false, `must NOT claim byte flavour: ${text}`);
 	}
 	assert.equal(isRequestBodyTooLarge("server rejected the request", { status: 413 }), true);

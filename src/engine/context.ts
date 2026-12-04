@@ -151,7 +151,9 @@ export function isRequestBodyTooLarge(text: string, error?: unknown): boolean {
 		const code = status ?? statusCode;
 		if (typeof code === "number") return code === 413;
 	}
-	const status = /^\s*(?:(?:error code:\s*|HTTP(?:\/\d+(?:\.\d+)?)?\s+))?([45]\d\d)(?=$|[\s:])/i.exec(text);
+	const status =
+		/(?:^|\n|\s*\()(?:error code:\s*)?([45]\d\d)(?=$|[\s:)])/i.exec(text)
+		?? /(?:^|[\s(])(?:HTTP[\w./:-]*\s+)([45]\d\d)(?=$|[\s:)])/i.exec(text);
 	if (status) return status[1] === "413";
 	return /\bstatus(?:\s+code)?\s*[:=]?\s*413\b|\b(?:FST_ERR_CTP_BODY_TOO_LARGE|(?:request )?body (?:is )?too large|request entity too large|payload too large|content too large)\b/i.test(text);
 }
