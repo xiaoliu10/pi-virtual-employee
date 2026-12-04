@@ -1104,6 +1104,40 @@ test("a thrown 413 resumes the committed input without replaying its attachment"
 	assert.equal(prompts, 1);
 });
 
+test("after a 413 shrink, a transient failure rides the existing backoff ladder instead of ending the turn", async (t) => {
+	const { engine, config, delays } = makeEngine(t);
+	supplierConfig(config);
+	const agent = engine.getOrCreateSession("body-413-transient");
+	agent.state.model = { ...agent.state.model, contextWindow: 200_000, maxTokens: 0 };
+	agent.state.messages = [
+		{ role: "user", content: "检查画面" },
+		{ role: "assistant", content: [{ type: "toolCall", id: "shot", name: "browser_screenshot", arguments: {} }] },
+		{ role: "toolResult", toolCallId: "shot", content: [{ type: "text", text: "frame" }, { type: "image", data: "A".repeat(1_200_000), mimeType: "image/jpeg" }] },
+	];
+	let continues = 0;
+	agent.prompt = async () => {
+		agent.state.errorMessage = BODY_413;
+		agent.state.messages.push({ role: "assistant", content: [], stopReason: "error" });
+	};
+	agent.continue = async () => {
+		continues += 1;
+		if (continues === 1) {
+			// The shrunken retry hits a transient gateway blip, not another 413.
+			agent.state.errorMessage = "Connection error.";
+			agent.state.messages.push({ role: "assistant", content: [], stopReason: "error" });
+		} else {
+			agent.state.errorMessage = undefined;
+			agent.state.messages.push({ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" });
+		}
+	};
+	await engine.promptWithRetry(agent, undefined, "body-413-transient", "task");
+	assert.equal(continues, 2);
+	const imagesLeft = agent.state.messages.reduce((n, m) => n + (Array.isArray(m.content) ? m.content.filter((p) => p.type === "image").length : 0), 0);
+	assert.equal(imagesLeft, 0, "the shrink happened before the transient failure");
+	assert.deepEqual(delays, [2000], "the post-shrink transient failure rides the existing backoff ladder");
+	assert.equal(agent.state.errorMessage, undefined);
+});
+
 test("an unchanged text-only 413 stops without a transient retry and is diagnosed as a body limit", async (t) => {
 	const { engine, config, delays } = makeEngine(t);
 	supplierConfig(config);

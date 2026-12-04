@@ -4353,10 +4353,13 @@ export class EmployeeEngine implements EmployeeRuntime {
 				// cannot be shrunk in place, so surface the rejection to the user.
 				this.stripDanglingAssistant(agent);
 				if (agent.state.messages.at(-1) === beforePrompt) throw new Error("HTTP 413");
-				return this.retryAfterBodyRejection(agent, conversationId);
+				if (this.turnAborts.has(conversationId)) throw err;
+				const body = await this.retryAfterBodyRejection(agent, conversationId);
+				retries += body.retries;
+				if (body.transient) threwTransient = true;
 			}
 			// A token-window rejection can usually be recovered by one compaction.
-			if (isContextOverflowError(text, err)) {
+			else if (isContextOverflowError(text, err)) {
 				const recovered = await this.recoverFromContextOverflow(agent);
 				if (recovered) {
 					console.warn("[engine] context overflow: retrying the request on a compacted transcript");
@@ -4364,9 +4367,11 @@ export class EmployeeEngine implements EmployeeRuntime {
 					return 0;
 				}
 				throw err;
+			} else if (!TRANSIENT_STREAM_ERROR.test(text)) {
+				throw err;
+			} else {
+				threwTransient = true;
 			}
-			if (!TRANSIENT_STREAM_ERROR.test(text)) throw err;
-			threwTransient = true;
 		}
 		for (;;) {
 			// Re-read EVERY iteration: a successful retry clears errorMessage, and
@@ -4374,7 +4379,11 @@ export class EmployeeEngine implements EmployeeRuntime {
 			// turn that had already produced its reply (caught by test-engine-retry).
 			const errorText = agent.state.errorMessage ?? "";
 			if (isRequestBodyTooLarge(errorText)) {
-				return retries + await this.retryAfterBodyRejection(agent, conversationId);
+				const body = await this.retryAfterBodyRejection(agent, conversationId);
+				retries += body.retries;
+				if (body.transient) threwTransient = true;
+				if (this.turnAborts.has(conversationId)) return retries;
+				continue;
 			}
 			// The relay may report the overflow as an in-turn error rather than throwing.
 			// Same recovery: shrink the transcript, then continue the same turn.
@@ -4387,7 +4396,10 @@ export class EmployeeEngine implements EmployeeRuntime {
 					retries++;
 					const nextError = agent.state.errorMessage ?? "";
 					if (isRequestBodyTooLarge(nextError)) {
-						return retries + await this.retryAfterBodyRejection(agent, conversationId);
+						const body = await this.retryAfterBodyRejection(agent, conversationId);
+						retries += body.retries;
+						if (body.transient) threwTransient = true;
+						continue;
 					}
 					// A locally fitting summary can still be rejected by the tokenizer at
 					// the provider. Bound the second attempt by the rejected request's
@@ -4401,7 +4413,10 @@ export class EmployeeEngine implements EmployeeRuntime {
 							await agent.continue();
 							retries++;
 							if (isRequestBodyTooLarge(agent.state.errorMessage ?? "")) {
-								return retries + await this.retryAfterBodyRejection(agent, conversationId);
+								const body = await this.retryAfterBodyRejection(agent, conversationId);
+								retries += body.retries;
+								if (body.transient) threwTransient = true;
+								continue;
 							}
 						}
 					}
@@ -4557,8 +4572,18 @@ export class EmployeeEngine implements EmployeeRuntime {
 		this.touchActivity(conversationId);
 	}
 
-	/** Retry only after shrinking the rejected request. The actual gateway limit is unknown. */
-	private async retryAfterBodyRejection(agent: Agent, conversationId: string): Promise<number> {
+	/**
+	 * Shrink-and-resume while the relay keeps rejecting the request BODY. Each
+	 * pass halves the outgoing image budget (or shortens an oversized tool
+	 * result) and only continues when the input measurably shrank — the
+	 * identical body is never replayed. Returns the retries performed plus a
+	 * transient flag: when a post-shrink continue fails with a TRANSIENT error
+	 * the caller feeds that into the main ladder, so a Connection error still
+	 * gets the standard backoff instead of ending the turn early. Throws
+	 * "HTTP 413" when nothing can be freed — the caller surfaces the honest
+	 * body-limit diagnosis instead of replaying the same oversized request.
+	 */
+	private async retryAfterBodyRejection(agent: Agent, conversationId: string): Promise<{ retries: number; transient: boolean }> {
 		let retries = 0;
 		while (retries < 3 && !this.turnAborts.has(conversationId)) {
 			this.stripDanglingAssistant(agent);
@@ -4585,14 +4610,18 @@ export class EmployeeEngine implements EmployeeRuntime {
 			retries++;
 			try {
 				await agent.continue();
-				const nextError = agent.state.errorMessage ?? "";
-				if (!isRequestBodyTooLarge(nextError)) return retries;
 			} catch (err) {
 				const text = err instanceof Error ? err.message : String(err);
-				if (!isRequestBodyTooLarge(text, err)) throw err;
+				if (isRequestBodyTooLarge(text, err)) continue;
+				if (TRANSIENT_STREAM_ERROR.test(text)) return { retries, transient: true };
+				throw err;
 			}
+			const nextError = agent.state.errorMessage ?? "";
+			if (isRequestBodyTooLarge(nextError)) continue;
+			if (TRANSIENT_STREAM_ERROR.test(nextError)) return { retries, transient: true };
+			return { retries, transient: false };
 		}
-		if (this.turnAborts.has(conversationId)) return retries;
+		if (this.turnAborts.has(conversationId)) return { retries, transient: false };
 		console.warn("[engine] HTTP 413: recovery stopped after bounded request reductions");
 		throw new Error("HTTP 413");
 	}
