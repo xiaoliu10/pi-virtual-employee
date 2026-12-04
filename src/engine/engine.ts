@@ -113,7 +113,7 @@ import { createMcpManager, type McpManager } from "./tools/mcp.js";
 import { AcpSessionMcp, type AcpMcpAttachReport } from "../acp/session-mcp.js";
 import { renderSessionDetail } from "./tools/session-detail.js";
 import { normalizeMcpServers } from "../shared/mcp.js";
-import { type CompactOutcome, estimateMessageTokens, estimateTokensSafe, fitToolResultText, FALLBACK_CONTEXT_WINDOW, FINAL_SUMMARY_PROMPT, heartbeatGoalOf, isContextOverflowError, maybeCompact, progressContextSlice, recentAssistantVisibleTexts, rehydrateMessages, stripDanglingAssistant, stripImagesForOverflowRecovery, substantialAnchorOf, SUMMARIZER_RETRY, taskAnchorOf, truncateToFit, usableContextWindow, turnMemoryPrefix, ZERO_USAGE } from "./context.js";
+import { type CompactOutcome, capBrowserScreenshotPayload, estimateImageBytes, estimateMessageTokens, estimateTokensSafe, fitToolResultText, FALLBACK_CONTEXT_WINDOW, FINAL_SUMMARY_PROMPT, heartbeatGoalOf, isContextOverflowError, isRequestBodyTooLarge, maybeCompact, progressContextSlice, recentAssistantVisibleTexts, rehydrateMessages, stripDanglingAssistant, stripImagesForOverflowRecovery, substantialAnchorOf, SUMMARIZER_RETRY, taskAnchorOf, truncateToFit, usableContextWindow, turnMemoryPrefix, ZERO_USAGE } from "./context.js";
 // P1 WorkSession wiring (router-worker-core.md §6.4/§11): the CCL ledger owns a
 // work:<id> session's cross-turn context.
 import { buildBundle, recordsToMessages, type ContextBundle } from "../context/bundle.js";
@@ -1217,10 +1217,13 @@ export class EmployeeEngine implements EmployeeRuntime {
 		// messages array (the double path must not start throwing — an error here
 		// would walk the transient-retry ladder with real backoff sleeps).
 		const outgoing = Array.isArray(context) ? (context as unknown as AgentMessage[]) : context.messages;
-		if (outgoing.some(message => message.role === "assistant" && !message.usage)) {
-			const patched = outgoing.map(message =>
+		let prepared = capBrowserScreenshotPayload(outgoing);
+		if (prepared.some(message => message.role === "assistant" && !message.usage)) {
+			prepared = prepared.map(message =>
 				message.role === "assistant" && !message.usage ? { ...message, usage: { ...ZERO_USAGE } } : message);
-			context = (Array.isArray(context) ? patched : { ...context, messages: patched }) as typeof context;
+		}
+		if (prepared !== outgoing) {
+			context = (Array.isArray(context) ? prepared : { ...context, messages: prepared }) as typeof context;
 		}
 
 		// Log the exact model id + endpoint each LLM call uses, so it's auditable
@@ -3997,6 +4000,9 @@ export class EmployeeEngine implements EmployeeRuntime {
 
 	/** Deterministic reply of last resort — always non-empty, in Chinese. */
 	private deterministicFailure(cause?: string): string {
+		if (cause && isRequestBodyTooLarge(cause)) {
+			return "⚠️ 这次没能完成：模型中转拒绝了过大的请求体（HTTP 413）。请减少图片数量、缩小附件，或把任务拆成更小的步骤。";
+		}
 		// Overflow FIRST (review e6c6fd82 #3): its message can contain "abort",
 		// and it is the strictly more specific diagnosis.
 		if (cause && isContextOverflowError(cause)) {
@@ -4336,15 +4342,21 @@ export class EmployeeEngine implements EmployeeRuntime {
 		let retries = 0;
 		let threwTransient = false;
 		let emptyStreak = 0;
+		const beforePrompt = agent.state.messages.at(-1);
 		try {
 			await this.driveTurn(host, agent, message, visionImages);
 		} catch (err) {
 			const text = err instanceof Error ? err.message : String(err);
-			// Provider says the prompt is too long (our estimate was low, or one
-			// enormous tool result dominated the transcript). Shrink the transcript
-			// and retry ONCE instead of losing the turn — the whole turn used to die
-			// here with nothing to show the user.
-			if (isContextOverflowError(text)) {
+			if (isRequestBodyTooLarge(text, err)) {
+				// A failed prompt may have committed the user input before throwing.
+				// Resume that history if present. Otherwise the original attachment
+				// cannot be shrunk in place, so surface the rejection to the user.
+				this.stripDanglingAssistant(agent);
+				if (agent.state.messages.at(-1) === beforePrompt) throw new Error("HTTP 413");
+				return this.retryAfterBodyRejection(agent, conversationId);
+			}
+			// A token-window rejection can usually be recovered by one compaction.
+			if (isContextOverflowError(text, err)) {
 				const recovered = await this.recoverFromContextOverflow(agent);
 				if (recovered) {
 					console.warn("[engine] context overflow: retrying the request on a compacted transcript");
@@ -4361,6 +4373,9 @@ export class EmployeeEngine implements EmployeeRuntime {
 			// using the stale first-failure text here kept the loop retrying a
 			// turn that had already produced its reply (caught by test-engine-retry).
 			const errorText = agent.state.errorMessage ?? "";
+			if (isRequestBodyTooLarge(errorText)) {
+				return retries + await this.retryAfterBodyRejection(agent, conversationId);
+			}
 			// The relay may report the overflow as an in-turn error rather than throwing.
 			// Same recovery: shrink the transcript, then continue the same turn.
 			if (errorText && isContextOverflowError(errorText)) {
@@ -4370,10 +4385,14 @@ export class EmployeeEngine implements EmployeeRuntime {
 					console.warn("[engine] context overflow reported in-turn: retrying on a compacted transcript");
 					await agent.continue();
 					retries++;
+					const nextError = agent.state.errorMessage ?? "";
+					if (isRequestBodyTooLarge(nextError)) {
+						return retries + await this.retryAfterBodyRejection(agent, conversationId);
+					}
 					// A locally fitting summary can still be rejected by the tokenizer at
 					// the provider. Bound the second attempt by the rejected request's
 					// size. Resume at the tool result without replaying the user task.
-					if (isContextOverflowError(agent.state.errorMessage ?? "") && !this.turnAborts.has(conversationId)) {
+					if (isContextOverflowError(nextError) && !this.turnAborts.has(conversationId)) {
 						this.stripDanglingAssistant(agent);
 						const before = estimateTokensSafe(agent.state.messages);
 						const target = Math.floor(before / 2);
@@ -4381,6 +4400,9 @@ export class EmployeeEngine implements EmployeeRuntime {
 							console.warn(`[engine] provider rejected compacted context (~${before} locally); continuing with shortened tool output (~${estimateTokensSafe(agent.state.messages)})`);
 							await agent.continue();
 							retries++;
+							if (isRequestBodyTooLarge(agent.state.errorMessage ?? "")) {
+								return retries + await this.retryAfterBodyRejection(agent, conversationId);
+							}
 						}
 					}
 					return retries;
@@ -4535,12 +4557,47 @@ export class EmployeeEngine implements EmployeeRuntime {
 		this.touchActivity(conversationId);
 	}
 
-	/**
-	 * Shrink the transcript so the next request fits: summarize the old head first
-	 * (keeps meaning), and if that cannot help — one huge tool result, or too short
-	 * to split — drop the oldest messages outright. Returns false when nothing could
-	 * be freed, so the caller can fail honestly instead of retrying forever.
-	 */
+	/** Retry only after shrinking the rejected request. The actual gateway limit is unknown. */
+	private async retryAfterBodyRejection(agent: Agent, conversationId: string): Promise<number> {
+		let retries = 0;
+		while (retries < 3 && !this.turnAborts.has(conversationId)) {
+			this.stripDanglingAssistant(agent);
+			const last = agent.state.messages.at(-1);
+			if (last?.role !== "user" && last?.role !== "toolResult") break;
+
+			const imageBytes = estimateImageBytes(capBrowserScreenshotPayload(agent.state.messages));
+			const tokens = estimateTokensSafe(agent.state.messages);
+			const budget = usableContextWindow(agent.state.model.contextWindow || FALLBACK_CONTEXT_WINDOW, agent.state.model.maxTokens)
+				- this.compactionReserve();
+			if (imageBytes > 0) {
+				stripImagesForOverflowRecovery(agent, 2, budget, Math.floor(imageBytes / 2));
+			}
+			// A long tool result can still exceed either limit after images are gone.
+			// The fitter preserves both ends and the matching tool call.
+			if (imageBytes === 0 || estimateTokensSafe(agent.state.messages) >= budget) {
+				fitToolResultText(agent, budget);
+			}
+			const afterBytes = estimateImageBytes(capBrowserScreenshotPayload(agent.state.messages));
+			const afterTokens = estimateTokensSafe(agent.state.messages);
+			if (afterTokens >= budget || (imageBytes > 0 ? afterBytes >= imageBytes : afterTokens >= tokens)) break;
+
+			console.warn(`[engine] HTTP 413: continuing with reduced input (Base64 image bytes ${imageBytes} → ${afterBytes})`);
+			retries++;
+			try {
+				await agent.continue();
+				const nextError = agent.state.errorMessage ?? "";
+				if (!isRequestBodyTooLarge(nextError)) return retries;
+			} catch (err) {
+				const text = err instanceof Error ? err.message : String(err);
+				if (!isRequestBodyTooLarge(text, err)) throw err;
+			}
+		}
+		if (this.turnAborts.has(conversationId)) return retries;
+		console.warn("[engine] HTTP 413: recovery stopped after bounded request reductions");
+		throw new Error("HTTP 413");
+	}
+
+	/** Shrink the transcript to fit the model's token window. */
 	private async recoverFromContextOverflow(agent: Agent): Promise<boolean> {
 		const window = agent.state.model.contextWindow || FALLBACK_CONTEXT_WINDOW;
 		// Same fit line the mid-turn budget gate (finishTurn) measures against:
