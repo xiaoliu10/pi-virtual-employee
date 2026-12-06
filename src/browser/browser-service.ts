@@ -17,6 +17,7 @@ import type { ConfigStore } from "../db/config-store.js";
 import { PageOwnership } from "./shared-session.js";
 import { applyConsentChange, deleteSnapshots, ensureSnapshotRoot, sweepSnapshots } from "./real-profile-consent.js";
 import type { BrowserRuntime, RuntimeStatus } from "./runtime.js";
+import { screenshotWithinCeiling } from "./screenshot-ceiling.js";
 
 /** Raised when the browser binary is missing and auto-install did not succeed. */
 export class BrowserRuntimeUnavailableError extends Error {
@@ -55,14 +56,6 @@ export interface InputFieldSummary {
 	filled: boolean;
 	valueLength: number;
 }
-/**
- * Screenshots go into the LLM context as base64. A full-viewport PNG is often
- * 1–2 MB (hundreds of thousands of tokens), and a long browser task takes many
- * screenshots — that overflows the context window and the model returns an empty
- * completion. JPEG at this quality keeps pages legible while staying ~10× smaller.
- */
-const SCREENSHOT_QUALITY = 70;
-
 export interface BrowserScreenshot {
 	base64: string;
 	mimeType: "image/jpeg";
@@ -763,11 +756,11 @@ export class BrowserService {
 		return { url: page.url(), title: await page.title(), text: raw.slice(0, TEXT_LIMIT), truncated };
 	}
 
-	/** Full-page-ish screenshot (current viewport) as base64 JPEG (see SCREENSHOT_QUALITY).
+	/** Current viewport as a size-bounded Base64 JPEG.
 	 *  Dimensions equal the viewport (1:1 with coordinate tools — mouseClick etc.). */
 	async screenshot(ownerId: string): Promise<BrowserScreenshot> {
 		const page = await this.getPage(ownerId);
-		const buf = await page.screenshot({ type: "jpeg", quality: SCREENSHOT_QUALITY });
+		const buf = await screenshotWithinCeiling((quality) => page.screenshot({ type: "jpeg", quality }));
 		return { base64: buf.toString("base64"), mimeType: "image/jpeg", viewport: { ...VIEWPORT } };
 	}
 

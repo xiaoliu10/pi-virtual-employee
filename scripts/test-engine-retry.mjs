@@ -1018,6 +1018,140 @@ for (const accept of [true, false]) {
 	});
 }
 
+test("request preflight keeps the newest browser images within the Base64 allowance", async (t) => {
+	let sent;
+	const { engine, config } = makeEngine(t, { streamFn: async (_model, context) => {
+		sent = context.messages;
+		return { result: async () => ({ role: "assistant", content: [], stopReason: "stop" }) };
+	} });
+	supplierConfig(config);
+	const agent = engine.getOrCreateSession("browser-byte-preflight");
+	const frame = { type: "image", data: "A".repeat(500_000), mimeType: "image/jpeg" };
+	const inbound = { role: "user", content: [frame] };
+	const messages = [inbound, ...Array.from({ length: 4 }, (_, i) => ({
+		role: "toolResult", toolName: "browser_screenshot", toolCallId: String(i),
+		content: [{ type: "text", text: `frame ${i}` }, frame],
+	}))];
+	await engine.rawStreamFn(agent.state.model, { messages }, {});
+	assert.notEqual(sent, messages, "the request uses a separate projection");
+	assert.equal(sent[0], inbound);
+	assert.equal(sent[1].toolCallId, "0");
+	assert.equal(sent[1].content[0].text, "frame 0");
+	assert.equal(sent[1].content[1].type, "text");
+	assert.deepEqual(sent.slice(2), messages.slice(2));
+	assert.equal(messages[1].content[1], frame, "history retains the original image");
+});
+
+const BODY_413 = '413: {"message":"Request body is too large","code":"FST_ERR_CTP_BODY_TOO_LARGE"}';
+
+for (const [layout, sizes, limit, expected] of [
+	["one latest image", [1_200_000], 100_000, [1_200_000, 0]],
+	["keep a smaller recent image", [1_200_000, 80_000], 100_000, [1_280_000, 80_000]],
+	["second 413 shrinks the remaining image", [1_200_000, 240_000], 100_000, [1_440_000, 240_000, 0]],
+]) {
+	test(`HTTP 413 recovery with ${layout}`, async (t) => {
+		const { engine, config, delays } = makeEngine(t);
+		supplierConfig(config);
+		const agent = engine.getOrCreateSession("body-413");
+		agent.state.model = { ...agent.state.model, contextWindow: 200_000, maxTokens: 0 };
+		const user = { role: "user", content: "检查画面" };
+		agent.state.messages = [user, ...sizes.flatMap((size, i) => [
+			{ role: "assistant", content: [{ type: "toolCall", id: `shot-${i}`, name: "browser_screenshot", arguments: {} }] },
+			{ role: "toolResult", toolCallId: `shot-${i}`, content: [
+				{ type: "text", text: "frame" }, { type: "image", data: "A".repeat(size), mimeType: "image/jpeg" },
+			] },
+		])];
+		assert.ok(estimateTokensSafe(agent.state.messages) < 100_000);
+		const sent = [];
+		let prompts = 0;
+		const send = () => {
+			assert.equal(agent.state.messages[0], user);
+			assert.equal(agent.state.messages.at(-1).toolCallId, `shot-${sizes.length - 1}`);
+			const payload = JSON.stringify(agent.state.messages);
+			sent.push([...payload.matchAll(/"data":"(A+)"/g)].reduce((n, m) => n + m[1].length, 0));
+			const tooLarge = Buffer.byteLength(payload) > limit;
+			agent.state.errorMessage = tooLarge ? BODY_413 : undefined;
+			agent.state.messages.push({ role: "assistant", stopReason: tooLarge ? "error" : "stop", content: tooLarge ? [] : [{ type: "text", text: "done" }] });
+		};
+		agent.prompt = async () => { prompts++; send(); };
+		agent.continue = async () => { send(); };
+		engine.compactWithLife = async () => assert.fail("413 recovery should shrink the image without asking for a model summary");
+		await engine.promptWithRetry(agent, undefined, "body-413", "task");
+		assert.equal(prompts, 1);
+		assert.deepEqual(sent, expected);
+		assert.deepEqual(delays, []);
+		assert.equal(agent.state.errorMessage, undefined);
+	});
+}
+
+test("a thrown 413 resumes the committed input without replaying its attachment", async (t) => {
+	const { engine, config } = makeEngine(t);
+	supplierConfig(config);
+	const agent = engine.getOrCreateSession("body-413-throw");
+	agent.state.model = { ...agent.state.model, input: ["text", "image"] };
+	let prompts = 0;
+	agent.prompt = async (message, images) => {
+		prompts++;
+		agent.state.messages.push({ role: "user", content: [{ type: "text", text: message }, ...images] });
+		throw Object.assign(new Error("gateway rejected input"), { status: 413 });
+	};
+	agent.continue = async () => {
+		const { content } = agent.state.messages.at(-1);
+		assert.equal(content[0].text, "inspect");
+		assert.equal(content.filter(p => p.type === "image").length, 0);
+	};
+	assert.equal(await engine.promptWithRetry(agent, undefined, "body-413-throw", "inspect", [{ data: "A".repeat(800_000), mimeType: "image/jpeg" }]), 1);
+	assert.equal(prompts, 1);
+});
+
+test("after a 413 shrink, a transient failure rides the existing backoff ladder instead of ending the turn", async (t) => {
+	const { engine, config, delays } = makeEngine(t);
+	supplierConfig(config);
+	const agent = engine.getOrCreateSession("body-413-transient");
+	agent.state.model = { ...agent.state.model, contextWindow: 200_000, maxTokens: 0 };
+	agent.state.messages = [
+		{ role: "user", content: "检查画面" },
+		{ role: "assistant", content: [{ type: "toolCall", id: "shot", name: "browser_screenshot", arguments: {} }] },
+		{ role: "toolResult", toolCallId: "shot", content: [{ type: "text", text: "frame" }, { type: "image", data: "A".repeat(1_200_000), mimeType: "image/jpeg" }] },
+	];
+	let continues = 0;
+	agent.prompt = async () => {
+		agent.state.errorMessage = BODY_413;
+		agent.state.messages.push({ role: "assistant", content: [], stopReason: "error" });
+	};
+	agent.continue = async () => {
+		continues += 1;
+		if (continues === 1) {
+			// The shrunken retry hits a transient gateway blip, not another 413.
+			agent.state.errorMessage = "Connection error.";
+			agent.state.messages.push({ role: "assistant", content: [], stopReason: "error" });
+		} else {
+			agent.state.errorMessage = undefined;
+			agent.state.messages.push({ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" });
+		}
+	};
+	await engine.promptWithRetry(agent, undefined, "body-413-transient", "task");
+	assert.equal(continues, 2);
+	const imagesLeft = agent.state.messages.reduce((n, m) => n + (Array.isArray(m.content) ? m.content.filter((p) => p.type === "image").length : 0), 0);
+	assert.equal(imagesLeft, 0, "the shrink happened before the transient failure");
+	assert.deepEqual(delays, [2000], "the post-shrink transient failure rides the existing backoff ladder");
+	assert.equal(agent.state.errorMessage, undefined);
+});
+
+test("an unchanged text-only 413 stops without a transient retry and is diagnosed as a body limit", async (t) => {
+	const { engine, config, delays } = makeEngine(t);
+	supplierConfig(config);
+	const agent = engine.getOrCreateSession("body-413-still-too-large");
+	agent.prompt = async () => {
+		agent.state.messages.push({ role: "user", content: "text only" });
+		agent.state.errorMessage = BODY_413;
+	};
+	agent.continue = async () => assert.fail("the unchanged body must not be replayed");
+	await assert.rejects(() => engine.promptWithRetry(agent, undefined, "body-413-still-too-large", "task"), /HTTP 413/);
+	assert.deepEqual(delays, []);
+	assert.match(engine.deterministicFailure("HTTP 413"), /中转拒绝了过大的请求体/);
+});
+
 test("mid-turn recovery fits one oversized tool response and preserves its call and task", async (t) => {
 	const { engine, config } = makeEngine(t);
 	supplierConfig(config);

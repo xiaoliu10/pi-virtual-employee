@@ -25,7 +25,7 @@ const bundle = join(workDir, "context.mjs");
 await build({
 	stdin: {
 			contents: `
-				export { estimateTokensSafe, estimateMessageTokens, countImageParts, VISION_TOKENS_PER_IMAGE, stripImagesForOverflowRecovery, IMAGE_STRIPPED_PLACEHOLDER, isContextOverflowError, truncateToFit, findCompactionCut, findForcedCompactionCut, stripDanglingAssistant, stripStaleUsage, progressContextSlice, FALLBACK_CONTEXT_WINDOW, usableContextWindow, FINAL_SUMMARY_PROMPT, isSyntheticUserMessage, taskAnchorOf, substantialAnchorOf, heartbeatGoalOf, maybeCompact, stripSyntheticPromptPrefix, turnMemoryPrefix, TURN_MEMORY_TAIL, lastAssistantTailOf, recentAssistantVisibleTexts, isCompactionTemplateText } from "./src/engine/context.ts";
+				export { estimateTokensSafe, estimateMessageTokens, countImageParts, estimateImageBytes, isRequestBodyTooLarge, VISION_TOKENS_PER_IMAGE, stripImagesForOverflowRecovery, IMAGE_STRIPPED_PLACEHOLDER, isContextOverflowError, truncateToFit, findCompactionCut, findForcedCompactionCut, stripDanglingAssistant, stripStaleUsage, progressContextSlice, FALLBACK_CONTEXT_WINDOW, usableContextWindow, FINAL_SUMMARY_PROMPT, isSyntheticUserMessage, taskAnchorOf, substantialAnchorOf, heartbeatGoalOf, maybeCompact, stripSyntheticPromptPrefix, turnMemoryPrefix, TURN_MEMORY_TAIL, lastAssistantTailOf, recentAssistantVisibleTexts, isCompactionTemplateText } from "./src/engine/context.ts";
 				export { buildAutonomousTurnPrefix } from "./src/scheduler/autonomous.ts";
 				// pi 1.x moved the compaction primitives to the coding-agent package;
 				// the app vendors them in src/engine/pi-compaction.ts.
@@ -40,7 +40,7 @@ await build({
 	format: "esm",
 	packages: "external",
 });
-const { estimateTokensSafe, estimateMessageTokens, countImageParts, VISION_TOKENS_PER_IMAGE, stripImagesForOverflowRecovery, IMAGE_STRIPPED_PLACEHOLDER, isContextOverflowError, truncateToFit, findCompactionCut, findForcedCompactionCut, stripDanglingAssistant, stripStaleUsage, progressContextSlice, FALLBACK_CONTEXT_WINDOW, estimateTokens, usableContextWindow, shouldCompact, DEFAULT_COMPACTION_SETTINGS, FINAL_SUMMARY_PROMPT, isSyntheticUserMessage, taskAnchorOf, substantialAnchorOf, heartbeatGoalOf, maybeCompact, stripSyntheticPromptPrefix, turnMemoryPrefix, TURN_MEMORY_TAIL, lastAssistantTailOf, recentAssistantVisibleTexts, isCompactionTemplateText, buildAutonomousTurnPrefix } = await import(pathToFileURL(bundle).href);
+const { estimateTokensSafe, estimateMessageTokens, countImageParts, estimateImageBytes, isRequestBodyTooLarge, VISION_TOKENS_PER_IMAGE, stripImagesForOverflowRecovery, IMAGE_STRIPPED_PLACEHOLDER, isContextOverflowError, truncateToFit, findCompactionCut, findForcedCompactionCut, stripDanglingAssistant, stripStaleUsage, progressContextSlice, FALLBACK_CONTEXT_WINDOW, estimateTokens, usableContextWindow, shouldCompact, DEFAULT_COMPACTION_SETTINGS, FINAL_SUMMARY_PROMPT, isSyntheticUserMessage, taskAnchorOf, substantialAnchorOf, heartbeatGoalOf, maybeCompact, stripSyntheticPromptPrefix, turnMemoryPrefix, TURN_MEMORY_TAIL, lastAssistantTailOf, recentAssistantVisibleTexts, isCompactionTemplateText, buildAutonomousTurnPrefix } = await import(pathToFileURL(bundle).href);
 
 const user = (text) => ({ role: "user", content: text, timestamp: Date.now() });
 const assistant = (text) => ({ role: "assistant", content: [{ type: "text", text }], timestamp: Date.now() });
@@ -83,8 +83,21 @@ test("every way a relay words 'too long' is recognised", () => {
 		"Error code: 400 - context length exceeded, reduce the length of the input prompt",
 		"the prompt is too long",
 		"too many tokens in the request",
+		// Byte-body rejections route into the SAME recovery (field 190, 2026-12-04).
+		'413: {"message":"Request body is too large","type":"api_error","code":"FST_ERR_CTP_BODY_TOO_LARGE"}',
+		"413 Request Entity Too Large",
+		"HttpError: 413 Payload Too Large",
 	];
 	for (const text of samples) assert.equal(isContextOverflowError(text), true, `must recognise: ${text}`);
+	// Only the byte flavour carries a byte ledger; token-worded overflows do not.
+	for (const text of ['413: {"message":"Request body is too large","code":"FST_ERR_CTP_BODY_TOO_LARGE"}', "Request body is too large", "payload too large", "HTTP/1.1 413", "Request Body Too Large", "status=413", "(413)", "request failed\n413"])  {
+		assert.equal(isRequestBodyTooLarge(text), true, `byte flavour must be recognised: ${text}`);
+	}
+	for (const text of ["maximum context length is 204800 tokens", "ECONNRESET", "order-413-ready", "/reports/413/", "build_413_x", "error 1413 too large", "task 4130", "Connection error: ECONNREFUSED example.com:413", '401: {"message":"API key 413 expired"}', "API key 413 expired", "visit /reports/413/now", "port 4130 closed"]) {
+		assert.equal(isRequestBodyTooLarge(text), false, `must NOT claim byte flavour: ${text}`);
+	}
+	assert.equal(isRequestBodyTooLarge("server rejected the request", { status: 413 }), true);
+	assert.equal(isRequestBodyTooLarge("content too large", { statusCode: 401 }), false);
 	for (const text of ["ECONNRESET", "429 rate limit exceeded", "invalid api key", "内容太长"]) {
 		assert.equal(isContextOverflowError(text), false, `must NOT claim: ${text}`);
 	}
@@ -951,6 +964,46 @@ test("strip stops escalating as soon as the budget is met (P1-1)", () => {
 	const stripped = stripImagesForOverflowRecovery(agent, 2, 8_000);
 	assert.equal(stripped, 2);
 	assert.equal(agent.state.messages.reduce((a, m) => a + countImageParts(m), 0), 1, "the fitting tail keeps its screenshot");
+});
+
+test("estimateImageBytes counts encoded bytes, including Base64 padding", () => {
+	const img = (chars) => ({ role: "toolResult", content: [{ type: "text", text: "shot" }, { type: "image", data: "A".repeat(chars), mimeType: "image/jpeg" }] });
+	assert.equal(estimateImageBytes([img(4000)]), 4000);
+	const padded = { role: "toolResult", content: [{ type: "image", data: "A".repeat(3998) + "==", mimeType: "image/jpeg" }] };
+	assert.equal(estimateImageBytes([padded]), 4000, "padding is included on the wire");
+	// Shape-drift branch (no type field) is still counted; text-only is zero.
+	const drift = { role: "toolResult", content: [{ data: "A".repeat(40), mimeType: "image/png" }] };
+	assert.equal(estimateImageBytes([drift]), 40);
+	assert.equal(estimateImageBytes([user("no images")]), 0);
+	// The token ledger is blind to this: two frames of 3 KB and 3 MB score alike.
+	const tiny = img(4), huge = img(4_000_000);
+	assert.equal(countImageParts(tiny), countImageParts(huge), "token view: identical frame count");
+	assert.ok(estimateImageBytes([huge]) > estimateImageBytes([tiny]) * 100_000, "byte view: ~1,000,000× apart");
+});
+
+test("the strip ladder keeps going while the BYTE ledger is over even though tokens already fit (field 190 413)", () => {
+	// Token-fitting transcript whose image PAYLOAD is over a byte ceiling — the
+	// exact shape of a relay 413: a small old frame, then a huge frame in the
+	// PROTECTED tail. Tokens trivially fit, so only the byte ledger can force
+	// the ladder past keep=2 into the protected tail (keep=1, keep=0).
+	const shot = (text, kb) => ({ role: "toolResult", content: [{ type: "text", text }, { type: "image", data: "A".repeat(Math.floor(kb * 1024 * 4 / 3)), mimeType: "image/jpeg" }] });
+	const messages = [user("巡检游戏画面"), shot("small-frame", 50), assistant("继续。"), shot("huge-frame", 300), assistant("继续。")];
+	const tokenBudget = 1_000_000;
+	// Token-only (old behaviour): keep=2 strips the one frame outside the tail and STOPS — the 300 KB tail frame survives.
+	const a1 = { state: { messages: structuredClone(messages) } };
+	assert.equal(stripImagesForOverflowRecovery(a1, 2, tokenBudget), 1, "token-only pass strips only the frame outside the tail");
+	assert.equal(estimateImageBytes(a1.state.messages), 400 * 1024, "the oversized tail frame is kept when only tokens are measured");
+	// Byte ceiling under the tail frame's weight: the ladder MUST enter the tail.
+	const a2 = { state: { messages: structuredClone(messages) } };
+	const ceiling = 100 * 1024;
+	const stripped = stripImagesForOverflowRecovery(a2, 2, tokenBudget, ceiling);
+	assert.equal(stripped, 2, "byte ceiling forces stripping the tail frame too (both frames gone)");
+	assert.equal(estimateImageBytes(a2.state.messages), 0, "payload must land under the ceiling");
+	assert.equal(a2.state.messages.reduce((a, m) => a + countImageParts(m), 0), 0);
+	// A ceiling the transcript already meets must not strip anything from the tail.
+	const a3 = { state: { messages: structuredClone(messages) } };
+	assert.equal(stripImagesForOverflowRecovery(a3, 2, tokenBudget, 400 * 1024), 1, "comfortable byte ceiling keeps the tail frame");
+	assert.equal(estimateImageBytes(a3.state.messages), 400 * 1024);
 });
 
 test("projection system messages carry the prompt in sections — CJK sections count at the CJK rate, not chars÷4 (review e7db0afd P2-A)", () => {

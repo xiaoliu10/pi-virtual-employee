@@ -30,8 +30,10 @@ import {
 // branchSummary roles on AgentMessage via declaration merging.
 import type { ContextCheckpoint, MessageRow } from "../db/history-store.js";
 import { isCompactionTemplateReport } from "./progress.js";
+import { SCREENSHOT_MAX_BYTES } from "../browser/screenshot-ceiling.js";
 import {
 	countImageParts,
+	estimateImageBytes,
 	estimateMessageTokens,
 	estimateTokensSafe,
 	FALLBACK_CONTEXT_WINDOW,
@@ -44,6 +46,7 @@ import {
 // 这里只 re-export，既有 import 路径（engine.ts、scripts/test-context.mjs）不破。
 export {
 	countImageParts,
+	estimateImageBytes,
 	estimateMessageTokens,
 	estimateTokensSafe,
 	FALLBACK_CONTEXT_WINDOW,
@@ -141,13 +144,23 @@ function contentText(content: string | { type: string; text?: string }[]): strin
 }
 
 
-/**
- * True for the provider's "input too long" rejection, however it is phrased by
- * the relay in front of the model (litellm, OpenAI-compatible gateways and the
- * vendors all word it differently).
- */
-export function isContextOverflowError(text: string): boolean {
-	return /contextwindowexceeded|context length|context_length_exceeded|maximum context|too many tokens|input tokens.*exceed|reduce the length of the input|prompt is too long/i.test(text);
+/** HTTP body-size rejection. A bare 413 inside an error detail may be an ID or port. */
+export function isRequestBodyTooLarge(text: string, error?: unknown): boolean {
+	if (error && typeof error === "object") {
+		const { status, statusCode } = error as { status?: unknown; statusCode?: unknown };
+		const code = status ?? statusCode;
+		if (typeof code === "number") return code === 413;
+	}
+	const status =
+		/(?:^|\n|\s*\()(?:error code:\s*)?([45]\d\d)(?=$|[\s:)])/i.exec(text)
+		?? /(?:^|[\s(])(?:HTTP[\w./:-]*\s+)([45]\d\d)(?=$|[\s:)])/i.exec(text);
+	if (status) return status[1] === "413";
+	return /\bstatus(?:\s+code)?\s*[:=]?\s*413\b|\b(?:FST_ERR_CTP_BODY_TOO_LARGE|(?:request )?body (?:is )?too large|request entity too large|payload too large|content too large)\b/i.test(text);
+}
+
+/** True for either a model token-window rejection or a gateway body-size rejection. */
+export function isContextOverflowError(text: string, error?: unknown): boolean {
+	return isRequestBodyTooLarge(text, error) || /contextwindowexceeded|context length|context_length_exceeded|maximum context|too many tokens|input tokens.*exceed|reduce the length of the input|prompt is too long/i.test(text);
 }
 
 /**
@@ -177,22 +190,56 @@ export const IMAGE_STRIPPED_PLACEHOLDER = "[截图已省略：上下文超限恢
  * caller passes the provider-fit budget and the transcript STILL does not fit,
  * protection narrows (2 → 1 → 0) until it does or every image is gone.
  * Without a budget the behavior is the original single pass.
+ *
+ * `maxBytes` caps the Base64 image portion for a smaller retry after HTTP 413.
+ * The gateway's total serialized request limit can differ from this target.
  */
-export function stripImagesForOverflowRecovery(agent: Agent, keepLastMessages = 2, budget?: number): number {
+export function stripImagesForOverflowRecovery(agent: Agent, keepLastMessages = 2, budget?: number, maxBytes?: number): number {
 	const before = estimateTokensSafe(agent.state.messages);
+	const bytesBefore = typeof maxBytes === "number" ? estimateImageBytes(agent.state.messages) : 0;
 	let stripped = 0;
-	const fits = () => typeof budget !== "number" || estimateTokensSafe(agent.state.messages) < budget;
+	const fits = () => (typeof budget !== "number" || estimateTokensSafe(agent.state.messages) < budget)
+		&& (typeof maxBytes !== "number" || estimateImageBytes(agent.state.messages) <= maxBytes);
 	const ladder = [keepLastMessages, 1, 0].filter((v, i, a) => v >= 0 && v <= keepLastMessages && a.indexOf(v) === i);
 	for (const keep of ladder) {
-		stripped += stripImagesOutsideTail(agent, keep);
+		stripped += stripImagesOutsideTail(agent, keep, typeof maxBytes === "number");
 		if (fits()) break;
 	}
 	if (stripped > 0) {
 		// Token view for field triage (review a1a019c4 P2-4): block counts alone
 		// cannot be cross-checked against the provider's limit.
-		console.warn(`[engine] overflow recovery: stripped ${stripped} image part(s) (estimated ~${before} → ~${estimateTokensSafe(agent.state.messages)} tokens${typeof budget === "number" ? `, budget ${budget}` : ""})`);
+		console.warn(`[engine] overflow recovery: stripped ${stripped} image part(s) (estimated ~${before} → ~${estimateTokensSafe(agent.state.messages)} tokens${typeof budget === "number" ? `, budget ${budget}` : ""}${typeof maxBytes === "number" ? `; image bytes ~${bytesBefore} → ~${estimateImageBytes(agent.state.messages)}, max ${maxBytes}` : ""})`);
 	}
 	return stripped;
+}
+
+// Enough for three maximum-size JPEGs after Base64 encoding. This is a local
+// browser-image allowance. The gateway's full body limit also includes text,
+// tool definitions and other attachments and is not known here.
+const BROWSER_SCREENSHOT_PAYLOAD_BYTES = 3 * 4 * Math.ceil(SCREENSHOT_MAX_BYTES / 3);
+
+/** Keep newer browser screenshots within the outgoing byte allowance, preserving history. */
+export function capBrowserScreenshotPayload<T extends AgentMessage>(messages: T[]): T[] {
+	let remaining = BROWSER_SCREENSHOT_PAYLOAD_BYTES;
+	let outgoing: T[] | undefined;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (message.role !== "toolResult" || message.toolName !== "browser_screenshot") continue;
+		let changed = false;
+		const content = message.content.map(part => {
+			if (part.type !== "image") return part;
+			if (part.data.length <= remaining) {
+				remaining -= part.data.length;
+				return part;
+			}
+			changed = true;
+			return { type: "text" as const, text: "[截图因请求体预算已省略，可依据保留的画面和文本继续。]" };
+		});
+		if (!changed) continue;
+		outgoing ??= messages.slice();
+		outgoing[i] = { ...message, content };
+	}
+	return outgoing ?? messages;
 }
 
 /** Last resort for indivisible tool exchanges. Apply the candidate only when
@@ -220,7 +267,10 @@ export function fitToolResultText(agent: Agent, budget: number): boolean {
 	return false;
 }
 
-function stripImagesOutsideTail(agent: Agent, keepLastMessages: number): number {
+function stripImagesOutsideTail(agent: Agent, keepLastMessages: number, bodyRejected: boolean): number {
+	const placeholder = bodyRejected
+		? "[图片已省略：中转拒绝了过大的请求体。请依据可用文本继续，无法核实的画面请如实说明。]"
+		: IMAGE_STRIPPED_PLACEHOLDER;
 	let stripped = 0;
 	const msgs = agent.state.messages;
 	const last = Math.max(0, msgs.length - keepLastMessages);
@@ -242,7 +292,7 @@ function stripImagesOutsideTail(agent: Agent, keepLastMessages: number): number 
 			if (b && typeof b === "object" && (b.type === "image" || (typeof b.data === "string" && typeof b.mimeType === "string"))) {
 				stripped += 1;
 				changed = true;
-				return { type: "text", text: IMAGE_STRIPPED_PLACEHOLDER };
+				return { type: "text", text: placeholder };
 			}
 			return block;
 		});

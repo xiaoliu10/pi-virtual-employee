@@ -137,6 +137,23 @@ export function countImageParts(message: AgentMessage): number {
 	return n;
 }
 
+/** Size in bytes of the ASCII Base64 image data. Provider wrappers and text are extra. */
+export function estimateImageBytes(messages: AgentMessage[]): number {
+	let bytes = 0;
+	for (const message of messages) {
+		// SAFETY: inspect the heterogeneous content blocks at runtime, as above.
+		const content = (message as unknown as { content?: unknown }).content;
+		if (!Array.isArray(content)) continue;
+		for (const block of content as { type?: unknown; data?: unknown; mimeType?: unknown }[]) {
+			if (!block || typeof block !== "object") continue;
+			if (block.type !== "image" && !(typeof block.data === "string" && typeof block.mimeType === "string")) continue;
+			if (typeof block.data !== "string") continue;
+			bytes += block.data.length;
+		}
+	}
+	return bytes;
+}
+
 /**
  * Same rule as estimateTokensSafe, for one ledger row — what the CJK-aware
  * budgets in bundle.ts / compact.ts measure.
