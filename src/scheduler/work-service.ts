@@ -126,16 +126,23 @@ export function buildWorkLearning(item: WorkItemRow, result: string): { title: s
 
 /** stopReason used when the wall-clock cap fires (kept as a constant so the
  * defer branches can recognise it — the deadline callback and the loop check
- * must agree on the exact string). The cap is now a STOP for the admin, not a
- * self-deferred continuation (design §8.2 删自动顺延复活 — the flood-loop of
- * 2026-11-06 was exactly an abort-revival layer stacking on another). */
+ * must agree on the exact string). Since 2026-12-06 the cap DEFERS on the
+ * task's rhythm (field: 91 windows / 57 timeout pauses, every one stranding a
+ * watching task behind a 30-min ⏸️ loop); §8.2's flood-loop lesson survives in
+ * the DEFER SHAPE, not in an admin block. */
 const TIMEOUT_STOP_REASON = "工作窗口时间上限已到，已暂停；请核查已发生的操作。";
-/** The honest pause a wall-clock cap produces: error/waiting_human only
- * re-enter through a user message or explicit instruction; the model can still
- * hand over cleanly BEFORE the cap with a self-declared [[NEXT_CHECK]]. The
- * copy names the per-item knob the admin actually has. Exported for tests. */
-export function timeoutPauseQuestion(maxMinutes: number): string {
-	return `已因时间上限（${maxMinutes} 分钟）暂停：请先核查已发生的操作（文件、浏览器、远端会话），再明确恢复；如任务确需更长窗口，用 update 调大本任务的 maxMinutes（如 180），或收窄范围/拆成多个任务。`;
+/**
+ * Defer interval for a wall-clock budget stop (2026-12-06 field ruling, box
+ * task 155e57c6): close SCHEDULED on the task's OWN rhythm — its NEXT_CHECK
+ * cadence EMA. Unknown rhythm → the default follow-up gap (1h). Never below
+ * MIN_NEXT_CHECK_MS: the 2026-11-06 flood-loop was an IMMEDIATE revival, and a
+ * rhythm-deferred window can never spin. Never beyond a day.
+ */
+function timeoutDeferMs(cadenceMs: number | null | undefined): number {
+	return Math.min(REMIND_MAX_MS, Math.max(MIN_NEXT_CHECK_MS, cadenceMs && cadenceMs > 0 ? cadenceMs : DEFAULT_NEXT_CHECK_MS));
+}
+function timeoutDeferReason(maxMinutes: number, deferMs: number): string {
+	return `时间上限（${maxMinutes} 分钟）已到，本轮已按任务节奏顺延（约 ${Math.max(1, Math.round(deferMs / 60_000))} 分钟后自动继续），非异常、无需人工恢复。`;
 }
 
 /** Max tool digests the recovery brief inlines (design §9: the brief is the
@@ -464,24 +471,34 @@ export class WorkService<Session extends WorkSession> {
 			// 2026-10-23). Read ONCE at window start: a change mid-window lands on the
 			// next window, never retargeting a cap already running.
 			if (item.max_minutes && item.max_minutes > 0) budget = { ...this.budget, maxMinutes: item.max_minutes };
-			// Window budget exhausted -> the deadline aborts the turn and the window
-			// STOPS for the admin (see TIMEOUT_STOP_REASON); its background work is
-			// preserved so the admin can inspect what it produced.
+			// Window budget exhausted -> the deadline aborts the turn; since
+			// 2026-12-06 the window DEFERS on the task's rhythm (no admin block —
+			// field: 57 timeout pauses stranded a watching task for up to 23h).
+			// Background work is preserved so the next window can pick up exactly
+			// where this one left off (that is what preserveBackground serves).
 				active.deadline = this.clock.setTimeout(() => this.abortActive(active, TIMEOUT_STOP_REASON, true), budget.maxMinutes * 60_000);
 			for (let turn = 0; budget.maxTurns <= 0 || turn < budget.maxTurns; turn++) {
 				// Fresh notebook and live identity on EVERY turn (including turn zero).
 				const fresh = store.get(item.id);
 				if (!fresh || fresh.status !== "working") return;
 				if (active.stopReason || !this.running || this.clock.now() - startedAt >= budget.maxMinutes * 60_000) {
-					// Wall-clock cap reached: STOP for the admin (design §8.2 删自动顺延
-					// 复活 — the flood-loop of 2026-11-06 was exactly an abort-revival
-					// layer stacking on another recovery layer). Only a user message or
-					// explicit instruction re-enters; a window that sees the cap coming
-					// can still hand over cleanly via a self-declared [[NEXT_CHECK]].
+					// Wall-clock cap reached (2026-12-06 field ruling): defer on the task's
+					// OWN rhythm instead of stranding a watching task behind a 30-minute
+					// ⏸️ reminder loop. §8.2's real lesson survives one layer down — this
+					// arms a RHYTHM follow-up (floor 15min, cap one day), never the
+					// immediate revival that fed 2026-11-06, and the finally-block
+					// runaway/origin gates still demote pathological closes to a human
+					// stop. A window that sees the cap coming can still hand over
+					// cleanly via a self-declared [[NEXT_CHECK]].
 					const timedOut = active.stopReason === TIMEOUT_STOP_REASON
 						|| (!active.stopReason && this.clock.now() - startedAt >= budget.maxMinutes * 60_000);
 					if (timedOut) {
-						question = timeoutPauseQuestion(budget.maxMinutes);
+						outcome = "scheduled";
+						nextCheckAt = this.clock.now() + timeoutDeferMs(item?.cadence_ms);
+						nextReason = timeoutDeferReason(budget.maxMinutes, nextCheckAt - this.clock.now());
+						// Engine-side defer holds the routine streak (no +1, no reset) —
+						// same contract as the resident-DONE defer below.
+						nextStreak = active.prevStreak ?? 0;
 						break;
 					}
 					question = active.stopReason ?? (budget.maxTurns > 0 ? "工作窗口预算已用尽，请管理员明确恢复。" : "工作窗口时间上限已到，请管理员明确恢复。");
@@ -581,10 +598,14 @@ export class WorkService<Session extends WorkSession> {
 				if (!current || current.status === "cancelled") return;
 				if (current.status !== "working") { outcome = "waiting_human"; break; }
 				// The deadline fired mid-turn (abort landed after the send settled):
-				// the wall-clock cap is the honest budget stop — same question as the
-				// loop-head branch, no auto-defer revival (design §8.2).
+				// the wall-clock cap defers on rhythm — same 2026-12-06 ruling as the
+				// loop-head branch (the flood-loop defense lives in the defer's
+				// rhythm floor and the runaway gate, not in an admin block).
 				if (active.stopReason === TIMEOUT_STOP_REASON) {
-					question = timeoutPauseQuestion(budget.maxMinutes);
+					outcome = "scheduled";
+					nextCheckAt = this.clock.now() + timeoutDeferMs(item?.cadence_ms);
+					nextReason = timeoutDeferReason(budget.maxMinutes, nextCheckAt - this.clock.now());
+					nextStreak = active.prevStreak ?? 0;
 					break;
 				}
 				if (active.stopReason || !this.running) { question = active.stopReason ?? "应用停止执行，请管理员明确恢复。"; break; }
@@ -721,10 +742,13 @@ export class WorkService<Session extends WorkSession> {
 		} catch (err) {
 			// A window that ran out of wall clock mid-send surfaces here as an abort
 			// — the same budget stop as the loop-head branch, NOT an execution error
-			// (the deadline already said what happened; no onError noise).
+			// (the deadline already said what happened; no onError noise). Same
+			// 2026-12-06 ruling: defer on rhythm instead of waiting_human.
 			if (active.stopReason === TIMEOUT_STOP_REASON) {
-				outcome = "waiting_human";
-				question = timeoutPauseQuestion(budget.maxMinutes);
+				outcome = "scheduled";
+				nextCheckAt = this.clock.now() + timeoutDeferMs(item?.cadence_ms);
+				nextReason = timeoutDeferReason(budget.maxMinutes, nextCheckAt - this.clock.now());
+				nextStreak = active.prevStreak ?? 0;
 			} else {
 				outcome = "waiting_human";
 				// Do not push raw exception strings (may include credentials/URLs).

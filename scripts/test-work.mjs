@@ -323,7 +323,7 @@ test("unlimited-turn window prompt: no turn count, explicit no-early-stop rule, 
 	assert.match(prefix, /时长上限 30 分钟/);
 });
 
-test("window prompt teaches segmentation and the honest budget stop (design §8.2: no auto-defer)", () => {
+test("window prompt teaches segmentation and the honest budget stop (2026-12-06: the cap defers on rhythm)", () => {
 	const prefix = buildWorkWindowPrefix({ title: "spay 巡检", goal: "7 天对账巡检", turn: 0, budget: { maxTurns: 0, maxMinutes: 90 } });
 	assert.match(prefix, /长任务请自行分段推进/, "the model is told to segment long work");
 	assert.match(prefix, /先把扫描跑完（结果写到文件/, "scan-then-fix-then-push order is explicit");
@@ -333,7 +333,8 @@ test("window prompt teaches segmentation and the honest budget stop (design §8.
 	assert.match(prefix, /时间真的不够且能干净交接时，就该按这里写/, "no conflict with the no-early-stop rule");
 	// The 2026-10-23 auto-defer ruling is DELETED (flood-loop 2026-11-06 root
 	// cause): the prompt must teach the truthful budget stop + early handover.
-	assert.match(prefix, /时间上限一到窗口就暂停等管理员明确恢复/, "the budget stop is stated honestly");
+	assert.match(prefix, /时间上限一到.{0,12}自动收尾/, "the budget stop is stated honestly (defers on rhythm, 2026-12-06)");
+	assert.doesNotMatch(prefix, /时间上限[^；。]{0,30}暂停等管理员/, "the cap itself must not read as an admin block (errors/still may)");
 	assert.match(prefix, /提前用 NEXT_CHECK 干净交接/, "…and clean handover is the model's own exit");
 	assert.doesNotMatch(prefix, /超时会自动顺延/, "no stale auto-defer promise may survive in the prompt");
 });

@@ -11,7 +11,7 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const tmp = await mkdtemp(join(root, "node_modules/.work-service-test-"));
 after(() => rm(tmp, { recursive: true, force: true }));
 buildSync({ stdin: { contents: 'export * from "./src/scheduler/work-service.ts"; export * from "./src/db/work-item-store.ts"; export { ContextStore } from "./src/context/store.ts"; export { createWorkTools } from "./src/engine/tools/work.ts";', resolveDir: root, loader: "ts" }, outfile: join(tmp, "service.mjs"), bundle: true, platform: "node", format: "esm", packages: "external" });
-const { createWorkTools, WorkService, WorkItemStore, buildWorkLearning, pushHeaderLabel, buildRecoveryBrief, timeoutPauseQuestion, ContextStore } = await import(pathToFileURL(join(tmp, "service.mjs")));
+const { createWorkTools, WorkService, WorkItemStore, buildWorkLearning, pushHeaderLabel, buildRecoveryBrief, ContextStore } = await import(pathToFileURL(join(tmp, "service.mjs")));
 const schema = (await readFile(join(root, "src/db/sqlite.ts"), "utf8")).match(/CREATE TABLE IF NOT EXISTS work_items \([\s\S]*?\);/)[0];
 const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(r => setImmediate(r)); };
 function deferred() { let resolve, reject; const promise = new Promise((r, j) => { resolve = r; reject = j; }); return { promise, resolve, reject }; }
@@ -352,15 +352,17 @@ test("deadline actually aborts a hung send, never races it with a new send", asy
 	assert.deepEqual(h.aborted, [first.id], "the hung send was aborted at the deadline");
 	assert.equal(h.sends.length, 1, "no new send was raced in");
 	gate.resolve({ reply: "[[TASK_DONE]]" }); await flush();
-	// Design §8.2 删自动顺延复活 (flood-loop 2026-11-06 root-cause semantics): a
-	// wall-clock timeout is a budget stop for the admin — the deferred window the
-	// old ruling armed IS the auto-revival that got deleted. The FAKE clock
-	// advanced past the deadline above; nothing may self-schedule a continuation.
+	// 2026-12-06 ruling: a wall-clock cap must NOT strand a watching task in
+	// waiting_human — the window defers on the task's OWN rhythm. The flood-loop
+	// defense is untouched: this is a rhythm-deferred follow-up (≥15min floor),
+	// never the immediate revival deleted in §8.2.
 	const firstRow = h.store.get(first.id);
-	assert.equal(firstRow.status, "waiting_human", "the timeout stops for the admin, no self-defer");
-	assert.match(firstRow.question ?? "", /时间上限（30 分钟）暂停/);
-	assert.match(firstRow.question ?? "", /调大 maxMinutes|拆成多个任务/, "the pause names the knobs that exist");
-	assert.equal(firstRow.next_check_at, null, "no continuation window is armed");
+	assert.equal(firstRow.status, "scheduled", "the timeout defers on rhythm, no human block");
+	assert.ok(firstRow.next_check_at !== null && firstRow.next_check_at > h.clock.time, "a continuation window is armed in the future");
+	assert.equal(firstRow.question, null, "nothing for a human to answer");
+	const firstPush = h.pushes[0]?.text ?? "";
+	assert.match(firstPush, /🔁/, "pushed as a rhythm continuation, not ⏸️");
+	assert.match(firstPush, /下次跟进/, "the card names the armed follow-up time");
 	assert.equal(h.store.get(first.id).answer, "已审批，请核查", "aborted send is not a successful delivery");
 	assert.equal(h.store.get(second.id).status, "done");
 	assert.equal(h.sends.length, 2);
@@ -981,45 +983,37 @@ test("explicit maxTurns 0 also means unlimited (0 is a ruling, not a falsy bug)"
 	assert.equal(h.store.get(h.store.list()[0].id).status, "done");
 });
 
-test("the wall-clock cap now STOPS the window for the admin (no auto-defer revival)", async t => {
-	// Design §8.2 / §5.2 (flood-loop 2026-11-06 root-cause semantics) DELETES the
-	// 2026-10-23 self-defer: the window reaching its wall clock is a budget stop.
-	// Each send advances the FAKE clock so the loop's time check trips without
-	// spinning in microtasks.
+test("the wall-clock cap now defers on the task's own rhythm (2026-12-06 ruling)", async t => {
+	// The cap is no longer an admin block: the window closes scheduled on the
+	// task's rhythm and re-fires without a human. Each send advances the FAKE
+	// clock so the loop's time check trips without spinning in microtasks.
 	const h = fixture(t, { options: { budget: { maxTurns: 0, maxMinutes: 30 } }, send: h2 => { h2.clock.time += 6 * 60_000; return { reply: "持续推进，尚未完成" }; } });
 	const item = h.create();
 	h.service.start(); await flush();
 	assert.ok(h.sends.length >= 5, "several turns ran inside the window");
 	const row = h.store.get(item.id);
-	assert.equal(row.status, "waiting_human", "the time cap stops for the admin");
-	assert.match(row.question ?? "", /时间上限（30 分钟）暂停/);
-	assert.match(row.question ?? "", /maxMinutes/, "the pause names the resize knob");
-	// No revival: advancing the clock must NOT start another window.
+	assert.equal(row.status, "scheduled", "the time cap defers, it does not pause");
+	assert.equal(row.question, null);
+	assert.ok(row.next_check_at !== null && row.next_check_at > h.clock.time, "a follow-up window is armed");
+	// Revival WITHOUT a user message: the deferred window re-fires on rhythm.
 	const sendsBefore = h.sends.length;
-	await h.clock.advance(6 * 60_000); await flush();
-	assert.equal(h.sends.length, sendsBefore, "no new send after the budget stop — revival needs a user message");
-	// The fixture runs on a FAKE clock; only the reminder timer may remain.
-	assert.ok(h.clock.timers.size <= 1, "the window deadline was cleared; at most the reminder timer remains");
+	await h.clock.advance(60 * 60_000 + 60_000); await flush();
+	assert.ok(h.sends.length > sendsBefore, "the deferred window re-fired itself — no human needed");
 });
 
-test("the FIRST hard timeout already pauses with the resize/split ask (no defer streak, no revival)", async t => {
-	// Design §8.2: the timeout auto-defer (and its consecutive-timeout breaker)
-	// is deleted — a task that cannot fit the budget stops at the FIRST cap
-	// instead of burning a +5min revival window nobody asked for.
+test("the FIRST hard timeout defers on rhythm; the retired streak meter stays untouched", async t => {
 	const h = fixture(t, { options: { budget: { maxTurns: 0, maxMinutes: 30 } }, send: h2 => { h2.clock.time += 6 * 60_000; return { reply: "持续推进，尚未完成" }; } });
 	const item = h.create();
 	h.service.start(); await flush();
 	const row = h.store.get(item.id);
-	assert.equal(row.status, "waiting_human", "the first cap stop lands in waiting_human");
-	assert.equal(row.timeout_streak, 0, "the defer meter is retired — nothing writes it");
-	assert.equal(row.next_check_at, null, "no +5min revival window");
-	assert.match(row.question ?? "", /调大本任务的 maxMinutes/, "the pause names the per-item knob that actually exists");
-	assert.match(row.question ?? "", /拆成多个任务/, "…or narrow/split the work");
-	// error/waiting_human only re-enter through a user message or explicit
-	// instruction: riding the clock forward must not resurrect the chain.
+	assert.equal(row.status, "scheduled", "the first cap stop defers");
+	assert.equal(row.timeout_streak, 0, "the old defer meter stays retired — nothing writes it");
+	assert.ok(row.next_check_at !== null, "a follow-up window is armed");
+	assert.equal(row.question, null);
+	assert.doesNotMatch(row.next_check_reason ?? "", /调大|maxMinutes/, "the copy must not chase the resize knob (field: 90→480→720 made it worse)");
 	const before = h.sends.length;
 	await h.clock.advance(2 * 3_600_000); await flush();
-	assert.equal(h.sends.length, before, "no auto-resume after the budget stop");
+	assert.ok(h.sends.length > before, "the chain re-fires on rhythm, no human required");
 });
 
 test("a stale timeout_streak in the row is inert: model-declared closes are unaffected (the defer meter is retired)", async t => {
@@ -1071,9 +1065,9 @@ test("the CATCH timeout exit also stops for the admin (production's most common 
 	const item = h.create();
 	h.service.start(); await flush();
 	const row = h.store.get(item.id);
-	assert.equal(row.status, "waiting_human", "a caught timeout must stop for the admin, not defer");
-	assert.match(row.question ?? "", /时间上限（30 分钟）暂停/);
-	assert.equal(row.next_check_at, null, "no revival window");
+	assert.equal(row.status, "scheduled", "a caught timeout also defers on rhythm");
+	assert.ok(row.next_check_at !== null, "the catch path arms the follow-up too");
+	assert.equal(row.question, null);
 	assert.deepEqual(h.errors, [], "a budget stop is not an execution error — no onError noise");
 });
 
@@ -1089,8 +1083,8 @@ test("a per-item maxMinutes overrides the service default for THAT window", asyn
 	h.service.start(); await flush();
 	assert.ok(h.sends.length >= 2, `must survive past the 30-minute service default (sends=${h.sends.length})`);
 	const row = h.store.get(item.id);
-	assert.equal(row.status, "waiting_human", "it still eventually stops — but at 90 minutes, not 30");
-	assert.match(row.question ?? "", /时间上限（90 分钟）暂停/, "the pause names the cap that ACTUALLY tripped");
+	assert.equal(row.status, "scheduled", "it defers — but only after the 90-minute per-item cap, not 30");
+	assert.match(row.next_check_reason ?? "", /时间上限（90 分钟）/, "the defer reason names the cap that ACTUALLY tripped");
 });
 
 test("unlimited turns: a cancel and a need-human pause still win immediately", async t => {
@@ -1429,7 +1423,21 @@ test("recovery brief content: recent tool digests (max 8, bounded lines) + the v
 	// Hand-written rows cannot blow the prefix up: each line is bounded.
 	const long = rec(1, "explode", "长".repeat(400), "长".repeat(400), 5);
 	assert.ok(buildRecoveryBrief([long]).length < 500, "individual lines are clipped");
-	assert.equal(timeoutPauseQuestion(90), "已因时间上限（90 分钟）暂停：请先核查已发生的操作（文件、浏览器、远端会话），再明确恢复；如任务确需更长窗口，用 update 调大本任务的 maxMinutes（如 180），或收窄范围/拆成多个任务。");
+});
+
+test("the timeout defer copy speaks rhythm, not admin knobs (2026-12-06 ruling)", async t => {
+	const h = fixture(t, { options: { budget: { maxTurns: 0, maxMinutes: 30 } }, send: h2 => { h2.clock.time += 6 * 60_000; return { reply: "推进中" }; } });
+	const item = h.create();
+	h.service.start(); await flush();
+	const row = h.store.get(item.id);
+	assert.equal(row.status, "scheduled");
+	assert.match(row.next_check_reason ?? "", /时间上限（30 分钟）/);
+	assert.match(row.next_check_reason ?? "", /顺延/);
+	assert.doesNotMatch(row.next_check_reason ?? "", /调大|maxMinutes|拆成多个任务/, "the copy must not send the admin chasing maxMinutes");
+	const pushed = h.pushes.at(-1)?.text ?? "";
+	assert.match(pushed, /🔁/, "a rhythm-deferred window pushes as a continuation");
+	assert.match(pushed, /下次跟进/);
+	assert.doesNotMatch(pushed, /⏸️/, "…never as a human block");
 });
 
 test("the first window after recoverWorking carries 【恢复简报】 in its prefix; a fresh task does not", async (t) => {
@@ -1498,14 +1506,15 @@ test("a gate-demoted window KEEPS the history (so the second strike escalates)",
 	assert.deepEqual(h.runawayCleared, [], "the demotion must not erase the evidence it acted on");
 });
 
-test("a time-budget stop lands in waiting_human even with the runaway counter set (the gate has no timeout exception any more)", async (t) => {
-	// With the auto-defer deleted (design §8.2) there IS no "time-budget
-	// deferral" for the postpone gate to spare: the wall-clock cap is a budget
-	// stop, and the gate only ever demotes model-declared `scheduled` outcomes.
-	// Same shape as the proven deadline test: EXPLICIT 30-minute budget, a gate
-	// blocks the first send so the window is in flight when the deadline fires.
-	// (A never-resolving send promise wedges whenIdle() forever — that hung the
-	// whole suite twice; the gate must be RESOLVED to let the turn settle.)
+test("a time-budget stop during a watchdog spin still demotes to the human stop (the gate spares nothing)", async (t) => {
+	// 2026-12-06: a clean wall-clock cap defers on rhythm — but the 2026-11-06
+	// flood-loop defense stays: when the watchdog has been killing loop spins in
+	// this session, a rhythm defer would just re-arm the spin, so the postpone
+	// gate demotes the scheduled close to waiting_human with the honest spin
+	// copy. Same shape as the proven deadline test: EXPLICIT 30-minute budget,
+	// a gate blocks the first send so the window is in flight when the deadline
+	// fires. (A never-resolving send promise wedges whenIdle() forever — that
+	// hung the whole suite twice; the gate must be RESOLVED to let the turn settle.)
 	let gate;
 	const h = fixture(t, { options: { budget: { maxTurns: 0, maxMinutes: 30 } }, send: () => gate.promise });
 	gate = h.gate();
@@ -1518,9 +1527,42 @@ test("a time-budget stop lands in waiting_human even with the runaway counter se
 	gate.resolve({ reply: "已保存进度" });
 	await h.service.whenIdle();
 	const row = h.store.get(item.id);
-	assert.equal(row.status, "waiting_human", "the budget stop pauses for the admin");
-	assert.match(row.question ?? "", /时间上限（30 分钟）暂停/, "it is the budget stop, not the spin copy");
-	assert.ok(!/循环空转/.test(row.question ?? ""), "and must not be described as a spin");
+	assert.equal(row.status, "waiting_human", "a spin-poisoned budget stop still stops for the admin");
+	assert.match(row.question ?? "", /循环空转/, "the spin copy — the gate ran over the defer");
+	assert.equal(row.next_check_at, null, "no follow-up armed behind a spinning window");
+});
+
+test("the timeout defer holds the routine streak (engine-side defer neither adds nor resets)", async t => {
+	// Same contract as the resident-DONE defer: the cron-degeneration warning
+	// (streak >= 3) must survive a budget stop, or a task that keeps hitting the
+	// cap loses the "you should become a scheduled task" signal forever.
+	const h = fixture(t, { options: { budget: { maxTurns: 0, maxMinutes: 30 } }, send: h2 => { h2.clock.time += 6 * 60_000; return { reply: "持续推进" }; } });
+	const item = h.create();
+	// setFixedStreak is status-guarded to 'scheduled'; plant the meter directly
+	// (same shape as the stale timeout_streak test).
+	h.db.prepare("UPDATE work_items SET fixed_streak = 3 WHERE id = ?").run(item.id);
+	h.service.start(); await flush();
+	const row = h.store.get(item.id);
+	assert.equal(row.status, "scheduled", "the cap defers");
+	assert.equal(row.fixed_streak, 3, "the streak is HELD, not reset by the engine-side defer");
+});
+
+test("the timeout defer rides the task's own cadence — floored at 15min, capped at a day", async t => {
+	const run = async (cadenceMs) => {
+		const h = fixture(t, { options: { budget: { maxTurns: 0, maxMinutes: 30 } }, send: h2 => { h2.clock.time += 6 * 60_000; return { reply: "推进中" }; } });
+		const item = h.create();
+		if (cadenceMs !== null) h.store.setCadence(item.id, cadenceMs);
+		h.service.start(); await flush();
+		const row = h.store.get(item.id);
+		assert.equal(row.status, "scheduled");
+		return row.next_check_at - h.clock.time;
+	};
+	const fast = await run(17 * 60_000);
+	assert.ok(fast >= 15 * 60_000 && fast <= 20 * 60_000, `own cadence honored above the spin floor (got ${fast / 60_000}min)`);
+	const unknown = await run(null);
+	assert.equal(unknown, 60 * 60_000, "unknown rhythm defers by the default follow-up gap (1h)");
+	const huge = await run(40 * 3_600_000);
+	assert.equal(huge, 24 * 3_600_000, "an enormous cadence caps at one day");
 });
 
 test("a zero-action narration window pauses honestly instead of burning budget on continue (review adaf0751 P2-B)", async t => {
