@@ -4,6 +4,20 @@
 
 开源前的内部迭代细节不在此逐一罗列（完整历史见 git log）；以下从开源基线版本开始记录。
 
+## 0.2.249
+
+### English
+
+- HTTP 413 (request body too large) no longer kills a task on the spot: when the model gateway rejects an oversized request, the engine now shrinks the same turn's input along a bounded ladder — dropping older browser screenshots outside the message tail first, then compacting the transcript — and retries in place instead of surfacing a failure card. A bare `413` inside error text is classified strictly, so a port, path, or ID that merely contains the digits no longer triggers the recovery; a transient blip on the post-shrink retry returns to the existing backoff ladder rather than becoming an immediate hard error, and when nothing more can be freed the honest 413 message is still returned. (#261)
+- Browser screenshots are now size-bounded before they ever leave the machine. Each JPEG frame must fit within a 400 KiB raw-byte ceiling (measured before Base64 expansion), using an automatic quality ladder (70 → 50 → 35 → 25) that preserves viewport coordinates; if even the lowest quality exceeds the ceiling, the frame is omitted with an explicit note instead of being sent. A pre-send byte check additionally caps the total screenshot bytes in the outgoing request (an allowance sized for three ceiling frames), replacing excess older frames with text placeholders, so oversized image payloads are intercepted before the gateway can answer 413. (#261)
+- The autonomous-task time cap no longer stalls work while waiting for a human. When a task reaches its time limit at any of the three timeout exits (loop head, post-send, catch), the outcome is now `scheduled` and the next check is deferred by the task's own rhythm — `clamp(cadence EMA or 1h, 15 min, 24h)` — with an honest reason stating this is not an error and needs no manual recovery, instead of instructing the planner to keep raising `maxMinutes`. The 2026-11-06 flood defense is retained intact: the 15-minute deferral floor prevents instant revival, and the runaway-downgrade and self-scheduling gates in `finally` still cover the new scheduled outcomes. The misleading pause copy has been corrected, and deferrals preserve the routine streak so cron-degraded reminders are not reset by a timeout. (#262)
+
+### 中文
+
+- HTTP 413（请求体过大）不再直接判任务失败：模型中转拒绝超大请求时，引擎现在沿有界梯子缩减同一轮的输入——先剔除消息尾部之外的旧浏览器截图，再压缩会话记录——并在原地重试，而不是抛出失败卡片。错误文本中的裸 `413` 改为严格分类，端口、路径或 ID 里恰好包含这三位数字不再误触发恢复；缩减后重试若遇到瞬断，会回到既有退避梯子而不是立刻硬失败，实在无内容可缩减时仍如实返回 413 提示。（#261）
+- 浏览器截图在离开本机前即受到体积约束。每一帧 JPEG 必须落在 400 KiB 原始字节上限内（按 Base64 膨胀前计量），通过自动降画质阶梯（70 → 50 → 35 → 25）实现且视口坐标保持不变；若最低画质仍超限，则明确省略该帧并附说明，而不是强行发送。发送前还有一道截图总字节预检（按三帧上限体量设定额度），把超额的旧截图替换为文本占位，使超大图片载荷在中转返回 413 之前就被拦截。（#261）
+- 自主任务的时间上限不再卡等人。任务在三处超时出口（循环头、send 之后、catch）到达时间上限时，结局改为 `scheduled`，下次检查按任务自身节奏顺延——`clamp(任务节奏 EMA 或 1h, 15min, 24h)`——并如实说明「非异常、无需人工恢复」，不再指引规划者不断调大 `maxMinutes`。2026-11-06 的洪水防线原样保留：15 分钟顺延下限杜绝立即复活，`finally` 中的 runaway 降级门与 origin 自排程门仍自动覆盖新的 scheduled 结局。误导性的暂停文案已修正，且顺延会保留 routine streak，cron 退化提醒不会被超时清零。（#262）
+
 ## 0.2.248
 
 ### English
