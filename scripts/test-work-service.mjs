@@ -591,16 +591,17 @@ test("three consecutive EXPIRED declarations escalate with kind-specific copy", 
 	assert.match(row.question, /2020-01-01 09:00/);
 });
 
-test("a TOO-NEAR declaration schedules at the 15-minute floor, healthy meter", async t => {
-	const h = fixture(t, { send: () => ({ reply: "进展正常\n[[NEXT_CHECK]]: 10分钟 | 批次间隔" }) });
+test("a TOO-NEAR declaration schedules at the 5-minute floor, healthy meter", async t => {
+	const h = fixture(t, { send: () => ({ reply: "进展正常\n[[NEXT_CHECK]]: 3分钟 | 批次间隔" }) });
 	const item = h.create("scheduled");
 	h.db.prepare("UPDATE work_items SET next_check_at = ? WHERE id = ?").run(h.clock.now(), item.id);
 	h.service.start(); await flush();
 	const row = h.store.get(item.id);
 	assert.equal(row.status, "scheduled");
-	assert.ok(row.next_check_at !== null && row.next_check_at === h.clock.now() + 15 * 60_000, "floor schedule, not +1h");
+	assert.ok(row.next_check_at !== null && row.next_check_at === h.clock.now() + 5 * 60_000, "floor schedule, not +1h");
 	assert.match(row.next_check_reason, /低于最短跟进间隔/);
-	assert.match(row.next_check_reason, /15 分钟/);
+	assert.match(row.next_check_reason, /5 分钟/);
+	assert.doesNotMatch(row.next_check_reason, /15 分钟/);
 	assert.equal(row.fallback_streak, 0, "a clamped-but-working cadence is not a failure");
 	assert.match(h.pushes[0].text, /最短间隔/);
 });

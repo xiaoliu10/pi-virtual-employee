@@ -606,6 +606,15 @@ test("conditions accept long text up to the 8000-char ceiling, including via app
 	assert.match(overflow.content[0].text, /不能超过/);
 });
 
+test("update accepts a five-minute nextCheck (floor lowered 15 → 5 minutes, owner ruling 2026-12-09)", async () => {
+	const f = fixture({ rows: [row({ status: "waiting_human", question: "需要人工" })] });
+	const result = await f.items({ action: "update", id: ID, nextCheck: "5m", reason: "五分钟后复查" });
+	assert.equal(result.details.ok, true, JSON.stringify(result.content));
+	const item = f.rows.get(ID);
+	assert.equal(item.status, "scheduled");
+	assert.ok(item.next_check_at - Date.now() > 4 * 60_000, "scheduled ~5 minutes out");
+});
+
 test("update reschedules a waiting_human item and rewrites conditions without an explicit confirmation phrase", async () => {
 	const f = fixture({
 		actor: actor({ text: "改成等批次生成后再查" }),
@@ -632,11 +641,12 @@ test("update reschedules a waiting_human item and rewrites conditions without an
 });
 
 for (const [label, status, params, pattern] of [
-	["unsupported ten-minute recurring follow-up", "scheduled", { conditions: "每十分钟跟进", repeatMinutes: 10 }, /至少需要 15 分钟/],
-	["text-only promise of ten-minute execution", "scheduled", { conditions: "活动时段每10分钟执行一次", nextCheck: "30m" }, /至少需要 15 分钟/],
+	["unsupported four-minute recurring follow-up", "scheduled", { conditions: "每四分钟跟进", repeatMinutes: 4 }, /至少需要 5 分钟/],
+	["ten-minute recurring follow-up is still not a cadence", "scheduled", { conditions: "每十分钟跟进", repeatMinutes: 10 }, /固定周期/],
+	["text-only promise of ten-minute execution", "scheduled", { conditions: "活动时段每10分钟执行一次", nextCheck: "30m" }, /至少需要 5 分钟|固定周期/],
 	["recurrence is not one nextCheck", "queued", { repeatMinutes: 30, nextCheck: "30m" }, /固定周期/],
-	["invalid nextCheck", "waiting_human", { nextCheck: "垃圾" }, /15 分钟|非法/],
-	["too-near nextCheck", "waiting_human", { nextCheck: "1m" }, /15 分钟/],
+	["invalid nextCheck", "waiting_human", { nextCheck: "垃圾" }, /5 分钟|非法/],
+	["too-near nextCheck", "waiting_human", { nextCheck: "4m" }, /5 分钟/],
 	["nextCheck while working", "working", { nextCheck: "30m" }, /pause|等本轮结束/],
 	["text rewrites while working", "working", { conditions: "新条件" }, /pause|等本轮结束/],
 	["goal rewrite while working", "working", { goal: "新目标" }, /pause|等本轮结束/],
