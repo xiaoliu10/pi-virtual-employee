@@ -642,10 +642,11 @@ test("update reschedules a waiting_human item and rewrites conditions without an
 
 for (const [label, status, params, pattern] of [
 	["unsupported four-minute recurring follow-up", "scheduled", { conditions: "每四分钟跟进", repeatMinutes: 4 }, /至少需要 5 分钟/],
+	["five-minute recurring follow-up is still not a cadence, and the floor prefix disappears", "scheduled", { repeatMinutes: 5 }, /固定周期/],
 	["ten-minute recurring follow-up is still not a cadence", "scheduled", { conditions: "每十分钟跟进", repeatMinutes: 10 }, /固定周期/],
-	["text-only promise of ten-minute execution", "scheduled", { conditions: "活动时段每10分钟执行一次", nextCheck: "30m" }, /至少需要 5 分钟|固定周期/],
+	["text-only promise of ten-minute execution", "scheduled", { conditions: "活动时段每10分钟执行一次", nextCheck: "30m" }, /固定周期/],
 	["recurrence is not one nextCheck", "queued", { repeatMinutes: 30, nextCheck: "30m" }, /固定周期/],
-	["invalid nextCheck", "waiting_human", { nextCheck: "垃圾" }, /5 分钟|非法/],
+	["invalid nextCheck", "waiting_human", { nextCheck: "垃圾" }, /不足 5 分钟/],
 	["too-near nextCheck", "waiting_human", { nextCheck: "4m" }, /5 分钟/],
 	["nextCheck while working", "working", { nextCheck: "30m" }, /pause|等本轮结束/],
 	["text rewrites while working", "working", { conditions: "新条件" }, /pause|等本轮结束/],

@@ -1560,6 +1560,8 @@ test("the timeout defer rides the task's own cadence — floored at 15min, cappe
 	};
 	const fast = await run(17 * 60_000);
 	assert.ok(fast >= 15 * 60_000 && fast <= 20 * 60_000, `own cadence honored above the spin floor (got ${fast / 60_000}min)`);
+	const floored = await run(2 * 60_000);
+	assert.equal(floored, 5 * 60_000, "a cadence below the floor clamps to the 5-minute floor (review P2)");
 	const unknown = await run(null);
 	assert.equal(unknown, 60 * 60_000, "unknown rhythm defers by the default follow-up gap (1h)");
 	const huge = await run(40 * 3_600_000);

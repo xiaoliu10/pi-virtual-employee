@@ -19,7 +19,7 @@
  * execution error or an admin pause wait for explicit admin resume. An unusable
  * NEXT_CHECK time soft-falls-back to the default re-check so the chain stays
  * alive.
- * Follow-ups must be at least 15 minutes away; no fixed polling cadence.
+ * Follow-ups must be at least MIN_NEXT_CHECK_MS away; no fixed polling cadence.
  */
 import { beijingNow } from "../engine/tools/time.js";
 

@@ -221,7 +221,7 @@ pi-agent-core `Agent` 每回合由 bundle 种入 `initialState.messages`；进�
 
 - 临时性错误：3 次退避重试（发送层既有 retry ladder）。
 - 结构性失败：`error` 态停住；**删除 WorkService 的自动顺延复活语义**；`waiting_human` 只被人消息解除（0.2.45 的重提醒陈旧性防御保留）。
-  - **2026-12-06 修订（现场 190 任务 91 窗口 / 57 次超时暂停全部卡等人）**：墙上时钟「时间上限」收尾不再进 `waiting_human`——按任务自身节奏（NEXT_CHECK cadence EMA，未知默认 1h；下限 15 分钟、上限 24h）自动顺延下一窗口。§8.2 的洪水防线保留在顺延**形状**里：绝不立即复活；watchdog 循环空转（runaway）与越权自排程（origin gate）仍降级停给管理员。暂停文案不再指引「调大 maxMinutes」（现场 90→480→720 证明了那是错路）。
+  - **2026-12-06 修订（现场 190 任务 91 窗口 / 57 次超时暂停全部卡等人）**：墙上时钟「时间上限」收尾不再进 `waiting_human`——按任务自身节奏（NEXT_CHECK cadence EMA，未知默认 1h；下限 5 分钟、上限 24h）自动顺延下一窗口。§8.2 的洪水防线保留在顺延**形状**里：绝不立即复活；watchdog 循环空转（runaway）与越权自排程（origin gate）仍降级停给管理员。暂停文案不再指引「调大 maxMinutes」（现场 90→480→720 证明了那是错路）。
 - 重启：working → `interrupted` → 恢复简报 → 重新入队（`recoverWorking` 既有，改简报内容）；`done`/`error`/`waiting_human` 不动。
 
 ### 8.3 进度与投递
