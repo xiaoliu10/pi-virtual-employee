@@ -44,7 +44,9 @@ export type WorkItemStatus = "proposed" | "queued" | "working" | "waiting_human"
  * when the budget is nearly spent instead of pushing half-done work. */
 export const DEFAULT_WINDOW_BUDGET = { maxTurns: 0, maxMinutes: 90 };
 /** Minimum model-selected follow-up interval (reject, never silently clamp). */
-export const MIN_NEXT_CHECK_MS = 15 * 60_000;
+export const MIN_NEXT_CHECK_MS = 5 * 60_000;
+/** The same floor in whole minutes, for prompt / refusal wording (single source). */
+export const MIN_NEXT_CHECK_MIN = MIN_NEXT_CHECK_MS / 60_000;
 /** Default re-check (a calm follow-up) used when a work window gives no usable
  * NEXT_CHECK: the declared time was unparseable/unusable. Keeps the chain
  * alive instead of halting it — a format slip must not kill a task
@@ -148,7 +150,7 @@ const ALL_MARKS = [AUTONOMOUS_DONE_MARK, AUTONOMOUS_HUMAN_MARK, AUTONOMOUS_NEXT_
  *   short date 「10月8日」「10-08」「10/8」 optional clock → this year, or next
  *              year once past; weekday 「周五」「星期五 9:40」 → next occurrence
  * Explicit 明天/后天 ALWAYS means that day. Reject malformed, impossible, past
- * or <15-minute times (rather than silently scheduling them) — explainNextCheck
+ * or <MIN_NEXT_CHECK_MS times (rather than silently scheduling them) — explainNextCheck
  * tells those three rejections apart.
  */
 /** Resolve the declared time WITHOUT the minimum-interval floor (still finite;
@@ -391,7 +393,7 @@ export function buildWorkWindowPrefix(ctx: WorkItemWindowContext): string {
 			? [`- 本任务是**常驻巡检**：没有「全部完成」的一天，禁止输出 ${AUTONOMOUS_DONE_MARK}（引擎不会接受——会被当作「本轮无异常」自动按节奏顺延并推送管理员）。本轮若需交付明细或巡检报告，直接写在本窗口回复正文中，由引擎随窗口结果推送到来源会话（工作窗口没有自行推群的通用发消息工具；未经工具投递确认，绝不要在正文里写「报告已推群」）。本轮无异常/无事发生 → ${AUTONOMOUS_NEXT_CHECK_MARK} 按既定节奏顺延（连续正常可按你声明的策略降频）；只有管理员能 cancel 结束常驻任务。`]
 			: [`- 目标全部完成 → 最后一行单独写 ${AUTONOMOUS_DONE_MARK}，上方给出成果总结。`]),
 		needHumanBullet,
-		`- 本轮告一段落但目标未完成 → 最后一行单独写 ${AUTONOMOUS_NEXT_CHECK_MARK}: 下次跟进时间 | 原因。时间用以下三种写法之一：①「30分钟」「2小时」相对时间；②「2026-10-05 09:40」带年份的完整时间；③「9:40」「9点30」「明天 9:40」钟点。口语变体（「9点半」「上午9点」等）会尽量兼容，但解析不了会按默认 1 小时顺延（连续 3 次无法解析才会暂停；时间部分不能为空——先时间再「| 原因」；至少距现在 15 分钟；非法/过去/过近时间不会原样生效：过期的时刻会立即补跑一次（连续 3 次声明已过期时刻会暂停）；不足 15 分钟会按最短间隔 15 分钟安排；完全无法解析才默认 1 小时顺延）。下次时间完全由本次执行结果决定，不约定固定频率，一天可多次也可隔天：\n  · 有卡点（等第三方补数据、等对方处理、等资源）→ 不要盲目定时重试：如果不确定卡点何时解决，先写 ${AUTONOMOUS_HUMAN_MARK} 把问题抛出来问清楚（如「这个卡点大概什么时候能解决？」），按答复定下次时间；\n  · 时间常识：深夜/非工作时间对接方通常不会处理，把跟进推到对方可能处理的时间，不要空查；\n  · 按「观察点」安排：一天里哪些时刻会有新信息（数据生成、批次跑完、出结果）就在那些时刻查，一天可以多次（如 09:00 查昨日、12:30 查今日上午、15:00 查今日下午）；\n  · 发现异常可缩短间隔、提前再查；连续多轮全无异常且无新信息才拉长。时间必须写明依据，不要不加思考地默认「明天同一时间」。若写不出合法时间，系统会按默认 1 小时顺延并在推送里告知管理员，不会因格式问题暂停。`,
+		`- 本轮告一段落但目标未完成 → 最后一行单独写 ${AUTONOMOUS_NEXT_CHECK_MARK}: 下次跟进时间 | 原因。时间用以下三种写法之一：①「30分钟」「2小时」相对时间；②「2026-10-05 09:40」带年份的完整时间；③「9:40」「9点30」「明天 9:40」钟点。口语变体（「9点半」「上午9点」等）会尽量兼容，但解析不了会按默认 1 小时顺延（连续 3 次无法解析才会暂停；时间部分不能为空——先时间再「| 原因」；至少距现在 ${MIN_NEXT_CHECK_MIN} 分钟；非法/过去/过近时间不会原样生效：过期的时刻会立即补跑一次（连续 3 次声明已过期时刻会暂停）；不足 ${MIN_NEXT_CHECK_MIN} 分钟会按最短间隔 ${MIN_NEXT_CHECK_MIN} 分钟安排；完全无法解析才默认 1 小时顺延）。下次时间完全由本次执行结果决定，不约定固定频率，一天可多次也可隔天：\n  · 有卡点（等第三方补数据、等对方处理、等资源）→ 不要盲目定时重试：如果不确定卡点何时解决，先写 ${AUTONOMOUS_HUMAN_MARK} 把问题抛出来问清楚（如「这个卡点大概什么时候能解决？」），按答复定下次时间；\n  · 时间常识：深夜/非工作时间对接方通常不会处理，把跟进推到对方可能处理的时间，不要空查；\n  · 按「观察点」安排：一天里哪些时刻会有新信息（数据生成、批次跑完、出结果）就在那些时刻查，一天可以多次（如 09:00 查昨日、12:30 查今日上午、15:00 查今日下午）；\n  · 发现异常可缩短间隔、提前再查；连续多轮全无异常且无新信息才拉长。时间必须写明依据，不要不加思考地默认「明天同一时间」。若写不出合法时间，系统会按默认 1 小时顺延并在推送里告知管理员，不会因格式问题暂停。`,
 		`- 工作过程中了解到执行条件（如「系统对账 08:00-09:30 自动跑，此时段勿手动对账」、依赖的单位/资源、账号权限边界）→ 立即用 manage_work 记录到条件里，后续窗口会带着这些条件工作。`,
 		lessonBullet,
 		unattendedBullet,

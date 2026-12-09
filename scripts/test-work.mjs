@@ -34,7 +34,7 @@ await build({
 	packages: "external",
 });
 const work = await import(pathToFileURL(bundle).href);
-const { parseWindowReply, parseNextCheck, explainNextCheck, buildWorkWindowPrefix, parseMiningReply, isDuplicateGoal, isSameDailySlot, nextRoutineStreak, DEFAULT_WINDOW_BUDGET } = work;
+const { parseWindowReply, parseNextCheck, explainNextCheck, buildWorkWindowPrefix, parseMiningReply, isDuplicateGoal, isSameDailySlot, nextRoutineStreak, DEFAULT_WINDOW_BUDGET, MIN_NEXT_CHECK_MS } = work;
 
 test("parseWindowReply classifies the four window outcomes", () => {
 	const done = parseWindowReply("对账完成，共 1204 笔无异常。\n[[TASK_DONE]]");
@@ -158,7 +158,8 @@ test("buildWorkWindowPrefix carries conditions, progress, lessons and the protoc
 	assert.match(prefix, /不要从历史消息里的旧日期推断今天/);
 	assert.match(prefix, /【自主任务】月末对账/);
 	assert.match(prefix, /【目标】核对 9 月流水/);
-	assert.match(prefix, /15 分钟/);
+	assert.match(prefix, /5 分钟/);
+	assert.doesNotMatch(prefix, /15 分钟/, "the follow-up floor wording follows MIN_NEXT_CHECK_MIN (5), not a stale literal");
 	assert.match(prefix, /系统自动对账 08:00-09:30/);
 	assert.match(prefix, /已核对 60%/);
 	assert.match(prefix, /登录态每天失效一次/);
@@ -209,20 +210,23 @@ test("explicit tomorrow always advances the day, even when its clock time is lat
 	assert.equal(target.getHours(), 9);
 });
 
-test("follow-up strictly rejects impossible, past, malformed and <15-minute times", () => {
+test("follow-up strictly rejects impossible, past, malformed and <5-minute times", () => {
 	const now = new Date("2026-09-30T10:00:00");
-	for (const raw of ["0m", "1m", "14min", "10:14", "30m junk", "later 11:00", "25:30", "11:99", "11:5", "2026-09-29T10:00:00", "2026-02-30T10:00:00", "2026-13-01T10:00:00", "2026-10-01T24:00:00"]) {
+	for (const raw of ["0m", "1m", "4min", "10:04", "30m junk", "later 11:00", "25:30", "11:99", "11:5", "2026-09-29T10:00:00", "2026-02-30T10:00:00", "2026-13-01T10:00:00", "2026-10-01T24:00:00"]) {
 		assert.equal(parseNextCheck(raw, now), undefined, raw);
 	}
+	assert.equal(parseNextCheck("5min", now), now.getTime() + 5 * 60_000, "5 minutes is the new floor and is accepted");
 	assert.equal(parseNextCheck("15min", now), now.getTime() + 15 * 60_000);
 	assert.equal(parseNextCheck("2026-09-30T10:15:00", now), now.getTime() + 15 * 60_000);
+	assert.equal(MIN_NEXT_CHECK_MS, 5 * 60_000, "follow-up floor is 5 minutes (owner ruling 2026-12-09; was 15)");
 });
 
 test("explainNextCheck separates past / tooNear / unparseable (2026-11-30 ruling)", () => {
 	const now = new Date("2026-11-30T10:00:00");
 	assert.equal(explainNextCheck("30m", now), undefined);
-	assert.equal(explainNextCheck("10分钟", now), "tooNear", "under the 15-min floor");
-	assert.equal(explainNextCheck("10:14", now), "tooNear");
+	assert.equal(explainNextCheck("4分钟", now), "tooNear", "under the 5-min floor");
+	assert.equal(explainNextCheck("10:04", now), "tooNear");
+	assert.equal(explainNextCheck("10分钟", now), undefined, "10 minutes is a legal interval once the floor is 5");
 	assert.equal(explainNextCheck("2020-01-01T10:00:00", now), "past", "explicit slot already gone");
 	assert.equal(explainNextCheck("嘎嘎", now), "unparseable");
 	assert.equal(explainNextCheck("", now), "unparseable");
@@ -233,7 +237,8 @@ test("explainNextCheck separates past / tooNear / unparseable (2026-11-30 ruling
 
 test("parseWindowReply carries the failure kind alongside the unusable declaration", () => {
 	const now = new Date("2026-11-30T10:00:00");
-	assert.equal(parseWindowReply("x\n[[NEXT_CHECK]]: 10分钟 | 依据", now).nextCheckFail, "tooNear");
+	assert.equal(parseWindowReply("x\n[[NEXT_CHECK]]: 4分钟 | 依据", now).nextCheckFail, "tooNear");
+	assert.equal(parseWindowReply("x\n[[NEXT_CHECK]]: 10分钟 | 依据", now).nextCheckFail, undefined, "10 minutes is legal above the 5-minute floor");
 	assert.equal(parseWindowReply("x\n[[NEXT_CHECK]]: 2020-06-01 09:00 | 早该查", now).nextCheckFail, "past");
 	assert.equal(parseWindowReply("x\n[[NEXT_CHECK]]: 嘎嘎 | 批次后", now).nextCheckFail, "unparseable");
 	assert.equal(parseWindowReply("x\n[[NEXT_CHECK]]: 30m | 依据", now).nextCheckFail, undefined);

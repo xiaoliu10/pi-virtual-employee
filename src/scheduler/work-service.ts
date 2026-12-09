@@ -17,7 +17,7 @@ import { allowsSelfScheduling, originLabel, resolveOrigin, type WorkOrigin } fro
  */
 import type { WorkItemRow, WorkItemStore } from "../db/work-item-store.js";
 import type { TurnRecord } from "../context/records.js";
-import { buildWorkWindowPrefix, DEFAULT_NEXT_CHECK_MS, DEFAULT_WINDOW_BUDGET, MIN_NEXT_CHECK_MS, nextRoutineStreak, parseWindowReply, REMIND_DEFAULT_MS, REMIND_MAX_MS, REMIND_MIN_MS } from "./work.js";
+import { buildWorkWindowPrefix, DEFAULT_NEXT_CHECK_MS, DEFAULT_WINDOW_BUDGET, MIN_NEXT_CHECK_MIN, MIN_NEXT_CHECK_MS, nextRoutineStreak, parseWindowReply, REMIND_DEFAULT_MS, REMIND_MAX_MS, REMIND_MIN_MS } from "./work.js";
 import { hasMiningSecrets } from "./mining.js";
 
 interface WorkSession {
@@ -713,7 +713,7 @@ export class WorkService<Session extends WorkSession> {
 							// floor. This is a WORKING schedule — feed the cadence meter
 							// like a valid declaration and treat the meter as healthy.
 							nextCheckAt = this.clock.now() + MIN_NEXT_CHECK_MS;
-							nextReason = `原声明间隔「${raw || "空"}」低于最短跟进间隔，已按最短间隔（15 分钟）安排${priorBasis}`;
+							nextReason = `原声明间隔「${raw || "空"}」低于最短跟进间隔，已按最短间隔（${MIN_NEXT_CHECK_MIN} 分钟）安排${priorBasis}`;
 							store.setCadence(item.id, MIN_NEXT_CHECK_MS);
 							if ((active.prevFallback ?? 0) > 0) store.setFallbackStreak(item.id, 0);
 							nextStreak = nextRoutineStreak(active.dueAt ?? undefined, active.prevStreak ?? 0, nextCheckAt);
