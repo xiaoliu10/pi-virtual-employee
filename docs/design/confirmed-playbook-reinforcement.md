@@ -30,14 +30,14 @@ IM 任务 → 分派 Worker → Worker 回投交付结果 → 结果可检索
 
 | 一手依据 | 可借鉴的做法 | 对 VE 的接入判断 |
 | --- | --- | --- |
-| LangSmith 官方 [Annotation Queues](https://docs.langchain.com/langsmith/annotation-queues) 与 [create_feedback(run_id)](https://reference.langchain.com/python/langsmith/client/Client/create_feedback) | 将人的评价附到指定运行，支持依据统一标准标注。 | `src/im/commands.ts` 和 `src/im/manager.ts` 接收明确指向交付的指令。用本地身份和交付记录绑定，避免按会话最近消息猜测。 |
-| [Agent Workflow Memory，ICML 2025](https://proceedings.mlr.press/v267/wang25bx.html) 与 [作者实现](https://github.com/zorazrw/agent-workflow-memory) | 从执行轨迹抽取可重用流程，然后按任务选择。论文摘要称 “selectively providing workflows to the agent”。 | 复用 `skill-review.ts` 的流程提取规则，把参数、关键分支和验收规则放进技能包。它的 Web 任务实验无法替 VE 证明现场复用效果。 |
-| [LangMem 的流程记忆](https://langchain-ai.github.io/langmem/concepts/conceptual_guide/)与[优化器接口](https://langchain-ai.github.io/langmem/reference/prompt_optimization/) | `create_prompt_optimizer` 接收带评价的轨迹，产出更新后的提示词。 | 可借鉴结构化评价与轨迹输入。VE 已有 `prompt-lab` 处理提示词改进，业务脚本、参数契约和验收规则仍需要各自版本化。 |
-| [Agent Skills 规格](https://agentskills.io/specification) | 运行时可先加载技能元数据，随后加载指令和需要的附件。`SKILL.md`、`scripts/`、`references/` 可继续沿用。 | `skills-prompt.ts` 为已登记流程分出按任务加载路径。强匹配时由 Worker 直接附带正文，辅助资料再按需读取。 |
-| Hermes Agent 的 [后台复盘实现](https://github.com/NousResearch/hermes-agent/blob/main/agent/background_review.py) 与缺陷报告 [#63388](https://github.com/NousResearch/hermes-agent/issues/63388)、[#80932](https://github.com/NousResearch/hermes-agent/issues/80932) | 独立复盘可围绕执行轨迹提出技能更新。缺陷报告记录了读后写约束与复盘工具不匹配、重复技能的案例。维护者指出前一问题已在主分支修复。报告只提供具体失效场景。 | 沿用 VE 已有复盘约束，先按任务族定位已有资产。为候选服务提供专用的既有版本读取接口，并记录拒绝与实际写入回执。由服务端按任务族校验重复候选。 |
-| [SkillsBench v4](https://arxiv.org/abs/2602.12670v4) 与 [SWE-Skills-Bench v2](https://arxiv.org/abs/2603.15401v2) | SkillsBench v4 的配对评估中，精选技能平均通过率从 33.9% 升到 50.5%，较聚焦的小包表现更好。SWE-Skills-Bench v2 中，98 个技能有 92 个未观察到统计显著效果，平均需求通过比例仅从 76.6% 升到 76.9%。后者还观察到个别技能让代理照抄模板并忽略任务的明确要求。两项评测的任务和配置不同，数值仅描述各自样本。 | 至少验证新参数、明确的用户覆盖要求和容易混淆的负例。试点比较同一类任务有无流程的效果，分别看命中、实际采用和业务验收。 |
+| LangSmith SDK 的 [create_feedback](https://github.com/langchain-ai/langsmith-sdk/blob/main/python/langsmith/client.py) | 将人的评价以 key/score/value 附到指定运行，`run_id`、`trace_id`、`project_id` 至少提供其一。 | `src/im/commands.ts` 和 `src/im/manager.ts` 接收明确指向交付的指令。用本地身份和交付记录绑定，避免按会话最近消息猜测。 |
+| [Agent Workflow Memory](https://arxiv.org/abs/2409.07429) 与 [作者实现](https://github.com/zorazrw/agent-workflow-memory) | 从执行轨迹归纳可重用子流程，抽象掉示例特定上下文，再注入代理记忆按任务选用；支持离线（有标注样本）与在线（从自身经验归纳）两种模式。 | 复用 `skill-review.ts` 的流程提取规则，把参数、关键分支和验收规则放进技能包。它在 WebArena/Mind2Web 上的实验无法替 VE 证明现场复用效果。 |
+| [LangMem](https://github.com/langchain-ai/langmem) 的 `create_prompt_optimizer` | 从带反馈的轨迹反思并产出更新后的提示词，支持按反馈优化。 | 可借鉴结构化评价与轨迹输入。VE 已有 `prompt-lab` 处理提示词改进，业务脚本、参数契约和验收规则仍需要各自版本化。 |
+| [crewAI 技能文档](https://github.com/crewAIInc/crewAI/blob/main/docs/concepts/skills.mdx) | 技能正文在激活时注入代理提示词，元数据先行，附件按需加载。`SKILL.md`、`scripts/`、`references/` 可继续沿用。 | `skills-prompt.ts` 为已登记流程分出按任务加载路径。强匹配时由 Worker 直接附带正文，辅助资料再按需读取。 |
+| Hermes Agent 的 [后台复盘实现](https://github.com/NousResearch/hermes-agent/blob/main/agent/background_review.py) 与缺陷报告 [#66180](https://github.com/NousResearch/hermes-agent/issues/66180)、[#67582](https://github.com/NousResearch/hermes-agent/issues/67582)、[#72269](https://github.com/NousResearch/hermes-agent/issues/72269) | 独立复盘可围绕执行轨迹提出技能更新。缺陷报告记录了自动学习的技能从不被加载、一天产生三个近重复、失败序列被写成「可靠工作流」的案例。数据来自单台安装的自报，无发生率基线。 | 沿用 VE 已有复盘约束，先按任务族定位已有资产。为候选服务提供专用的既有版本读取接口，并记录拒绝与实际写入回执。由服务端按任务族校验重复候选。 |
+| [SkillsBench](https://arxiv.org/abs/2602.12670) 与 [SkillLearnBench](https://arxiv.org/abs/2604.20087) | SkillsBench 的配对评估中，人工精选技能平均通过率从 33.9% 升到 50.5%，较聚焦的小包表现更好；摘要只证明了人工精选技能的收益。SkillLearnBench 结论为「external feedback 带来真实改进，self-feedback 单独使用会产生 recursive drift」。两项评测任务和配置不同，数值仅描述各自样本。 | 至少验证新参数和容易混淆的负例，试点比较同一类任务有无流程的效果，分别看命中、实际采用和业务验收。 |
 
-LangSmith 的接口说明是 “Create feedback for a run, a project, or a thread.” Agent Skills 规格把指令加载的时点写成 “when the skill is activated”。两者分别支持明确归因和按需加载。
+LangSmith SDK 的接口说明是「Create feedback for a run.」，参数要求 `run_id`、`trace_id`、`project_id` 至少提供其一。crewAI 文档写明技能正文「injected into the agent's prompt when the skill is activated」。两者分别支持明确归因和按需加载。
 
 [推断] VE 可以将人工验收、轨迹提取和按任务加载串成一次操作。通过样本验证后的版本获得高优先级，流程的适用条件继续控制选用范围。
 
@@ -126,3 +126,5 @@ flowchart LR
 ## 6. 证据边界
 
 现场日志样本不足以量化 VE 整体完成率，也不能证明目前所有重复失败都源于流程复用。网关、浏览器、权限、目标系统状态需要分开归因。本方案的胜负应由试点数据决定。首期采用「按日期和区域生成只读对账摘要」作为任务族，初始样本用合成数据构造。跨人共享、外部写入、全库迁移和自动优化属于后续验证范围。
+
+外部证据的核验方式：SkillsBench 与 SkillLearnBench 的摘要、Hermes 源码与 issue 取自已完成研究子代理的一手抓取留档；LangSmith SDK、LangMem、crewAI、Agent Workflow Memory 取自子代理克隆的仓库文本。研究用的另外两个子代理超时未产出，本机网络出口在定稿时不可用，agentskills.io 与论文出版页未能在线复核，相关表述已改用上述可验证来源或删除。
