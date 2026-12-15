@@ -212,6 +212,89 @@ export class VersionBundles {
   // Persist only a fixed state, never caller-provided diagnostic text or credentials.
   this.db.prepare("UPDATE rsi_versions SET quarantined=1 WHERE id=?").run(id);
  }
+ /**
+  * Human-confirmed release (docs/design/confirmed-playbook-reinforcement.md §4.2,
+  * PR #265 implementation): atomic pointer move gated INSIDE the transaction on
+  * caller authorization + verification receipt. `expectedStableId: null` publishes
+  * the first version; otherwise it must equal the current stable (v2 upgrade,
+  * previous kept for §4.3 fallback). Deliberately separate from the RSI trial
+  * channel: a human release never consumes a trial slot.
+  */
+ publishVerified(input: { family: string; scopeKey: string; candidateId: string; expectedStableId: string | null; authorize: () => boolean; verifiedReceipt: () => boolean }): { ok: boolean; reason?: string } {
+  return this.atomic(() => {
+   text(input.family); text(input.scopeKey);
+   const v = this.get(input.candidateId);
+   if (!v || v.family !== input.family || v.scopeKey !== input.scopeKey) return { ok: false, reason: "candidate-mismatch" };
+   if (this.blocked(input.candidateId) || !this.verify(input.candidateId)) return { ok: false, reason: "candidate-unverified" };
+   if (input.authorize() !== true) return { ok: false, reason: "unauthorized" };
+   if (input.verifiedReceipt() !== true) return { ok: false, reason: "no-verify-receipt" };
+   const p = this.pointer(input.family, input.scopeKey);
+   if (input.expectedStableId === null) {
+    if (p) return { ok: false, reason: "pointer-exists" };
+    this.db.prepare("INSERT INTO rsi_version_pointers(family,scope,stable) VALUES(?,?,?)").run(input.family, input.scopeKey, input.candidateId);
+   } else {
+    if (!p || p.stable !== input.expectedStableId) return { ok: false, reason: "stale-pointer" };
+    if (p.trial) return { ok: false, reason: "trial-pending" };
+    if (!this.verify(input.expectedStableId)) return { ok: false, reason: "predecessor-unverified" };
+    this.db.prepare("UPDATE rsi_version_pointers SET previous=stable, stable=? WHERE family=? AND scope=? AND stable=?").run(input.candidateId, input.family, input.scopeKey, input.expectedStableId);
+   }
+   return { ok: true };
+  });
+ }
+ /**
+  * Retire a human-published flow (acceptance retraction, design §4.3): the
+  * version is quarantined AND the pointer released (or walked back to a
+  * verified predecessor), so the scope can publish a fresh first version
+  * later instead of being locked forever by registerStable.
+  */
+ retire(input: { family: string; scopeKey: string; expectedVersionId: string }): { ok: boolean; reason?: string } {
+  return this.atomic(() => {
+   text(input.family); text(input.scopeKey);
+   const p = this.pointer(input.family, input.scopeKey);
+   if (!p) return { ok: false, reason: "no-pointer" };
+   if (p.trial) return { ok: false, reason: "trial-pending" };
+   if (p.stable !== input.expectedVersionId) return { ok: false, reason: "stale-version" };
+   this.markQuarantined(input.expectedVersionId);
+   if (p.previous && !this.blocked(p.previous) && this.verify(p.previous)) {
+    this.db.prepare("UPDATE rsi_version_pointers SET stable=previous, previous=NULL WHERE family=? AND scope=?").run(input.family, input.scopeKey);
+   } else {
+    this.db.prepare("DELETE FROM rsi_version_pointers WHERE family=? AND scope=?").run(input.family, input.scopeKey);
+   }
+   return { ok: true };
+  });
+ }
+ /**
+  * Re-approve an earlier quarantined version after a retraction (design §4.1
+  * 「重新固化」/§4.3「恢复历史版本」): same authorization + receipt gates as a
+  * publish. Clears the quarantine tombstone ONLY for this exact version —
+  * identical bytes staged via stage() stay blocked while quarantined.
+  */
+ restore(input: { family: string; scopeKey: string; versionId: string; authorize: () => boolean }): { ok: boolean; reason?: string } {
+  // Deliberately NO receipt gate here: a restored version is NOT published —
+  // the caller must re-run independent verification against the restored
+  // bundle and only then publishVerified() it (fresh receipt, fresh pointer).
+  return this.atomic(() => {
+   text(input.family); text(input.scopeKey);
+   const v = this.get(input.versionId);
+   if (!v || v.family !== input.family || v.scopeKey !== input.scopeKey) return { ok: false, reason: "no-version" };
+   if (!this.verify(input.versionId)) return { ok: false, reason: "corrupted" };
+   if (input.authorize() !== true) return { ok: false, reason: "unauthorized" };
+   const p = this.pointer(input.family, input.scopeKey);
+   if (p && p.stable === input.versionId) return { ok: false, reason: "already-stable" };
+   // CRITICAL (review P1-1, run c61feb6c): restore ONLY clears the quarantine
+   // tombstone — it must NOT install a pointer. A restored version is NOT
+   // published; the caller re-verifies it and lands it through
+   // publishVerified (expectedStableId:null inserts the first-version
+   // pointer atomically). Installing a pointer here made unverified content
+   // instantly selectable by business runs.
+   this.db.prepare("UPDATE rsi_versions SET quarantined=0 WHERE id=?").run(input.versionId);
+   return { ok: true };
+  });
+ }
+ /** Current stable id for a family+scope (peek, no pin). */
+ stableId(input: { family: string; scopeKey: string }): string | undefined {
+  return this.pointer(input.family, input.scopeKey)?.stable ?? undefined;
+ }
  completeRun(runId: string): void { this.db.prepare("DELETE FROM rsi_version_pins WHERE run=?").run(runId); }
  reconcile(activeRunIds: string[]): { unknownRunIds: string[] } {
   if (activeRunIds.length > 4096) fail(); activeRunIds.forEach(text);

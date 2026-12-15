@@ -384,6 +384,14 @@ export interface AppConfig {
 		 * when fetching auto-update metadata/installers from a private Gitee repo.
 		 * Empty = anonymous (public repo). */
 		updateFeedToken?: string;
+		/**
+		 * Confirmed-playbook pilot (docs/design/confirmed-playbook-reinforcement.md):
+		 * human-acceptance-driven reuse of a VERIFIED read-only flow (currently the
+		 * reconciliation-summary family). Default OFF — per-profile opt-in; when off
+		 * no result ids are minted and /验收 answers 未启用. Reuse runs the
+		 * human-reviewed controlled template only — never model-generated code.
+		 */
+		playbook?: { enabled: boolean };
 	};
 	/**
 	 * Computer-use / browser automation. When enabled the employee gets Playwright
@@ -692,7 +700,7 @@ export const DEFAULTS: AppConfig = {
 	identity: { name: "客服小派", role: "虚拟客服", duty: "在线为客户提供专业、礼貌、高效的服务", serviceHours: "7×24h" },
 	im: { enabled: false, channels: [], ack: { enabled: true, text: "👍 收到，正在处理…" } },
 	general: { autostart: false, language: "zh-CN", requestTimeoutMin: 0, longTaskProgressMin: 15, taskProgressMin: 30, turnTimeoutMin: 20, maxToolSteps: 0,
-			progressWatchdog: { enabled: true, stallWindowMs: 300_000, windowSize: 32, softStopAfterWindows: 2, hungRequestCapMs: 600_000 }, taskPlanning: { enabled: true }, chatDispatch: { enabled: true }, workerKeepAliveMin: 120, autoUpdate: true, updateFeedToken: "", oneOffRetentionDays: 30, messageRetentionDays: 30, engineKernel: "legacy" as const, piRegistryUrl: "" },
+			progressWatchdog: { enabled: true, stallWindowMs: 300_000, windowSize: 32, softStopAfterWindows: 2, hungRequestCapMs: 600_000 }, taskPlanning: { enabled: true }, chatDispatch: { enabled: true }, workerKeepAliveMin: 120, autoUpdate: true, updateFeedToken: "", oneOffRetentionDays: 30, messageRetentionDays: 30, engineKernel: "legacy" as const, piRegistryUrl: "", playbook: { enabled: false } },
 	browser: { enabled: false, headless: true, allowedDomains: [], downloadHost: "", useRealProfile: false },
 	computer: DEFAULT_COMPUTER_CONFIG,
 	scheduler: { enabled: true },
