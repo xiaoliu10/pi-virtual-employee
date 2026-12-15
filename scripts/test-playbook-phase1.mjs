@@ -286,6 +286,64 @@ test("artifact without the requested region reports 数据缺失 honestly", asyn
 	assert.match(res.text, /数据缺失/);
 });
 
+test("review: contract-mismatch branch REALLY falls back (verified artifact present)", async () => {
+	const { store, bundles, service, inboundDir } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	// Publish a rogue pointer with a DIFFERENT contractHash, then make the
+	// input artifact EXIST — so a null from runPlaybook can only come from the
+	// contract-mismatch branch, not from the no-input-artifact branch
+	// (the previous test was 假绿: the fallback fired before contract check).
+	// Simulate the rogue having REPLACED the pointer: retire the legit one
+	// first (publishVerified expected:null refuses when a pointer exists).
+	await bundles.retire({ family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1"), expectedVersionId: bundles.stableId({ family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1") }) });
+	const rogue = bundles.stage({
+		family: "reconciliation-report", kind: "script", scopeKey: originScopeKey("dt:group:g1"),
+		contractHash: "deadbeefdeadbeef", environmentHash: RECONCILE_ENVIRONMENT_HASH,
+		entry: RECONCILE_TEMPLATE.entry, files: RECONCILE_TEMPLATE.files,
+	});
+	await bundles.publishVerified({
+		family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1"),
+		candidateId: rogue.id, expectedStableId: null,
+		authorize: () => true, verifiedReceipt: () => true,
+	});
+	writeArtifact(inboundDir, { businessDate: "2026-12-10", regionCode: "A" }, [{ region: "A", amount: 42, count: 1 }]);
+	const statsBefore = service["opts"].store.stats().fallback ?? 0;
+	const res = await service.runPlaybook({ conversationId: "dt:group:g1", instruction: INSTRUCTION, runId: "worker-rogue2" });
+	assert.equal(res, null, "unattributable content never executes");
+	assert.equal((service["opts"].store.stats().fallback ?? 0) - statsBefore, 1, "exactly one new fallback");
+	assert.equal(bundles.stableId({ family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1") }), rogue.id,
+		"rogue stays published; the guard is at execution time");
+	const recon = bundles.reconcile([]);
+	assert.deepEqual(recon.unknownRunIds, [], "the failed run's pin was released");
+});
+
+test("review: revocation DURING the chain blocks the publish inside the transaction", async () => {
+	const { store, bundles, service, ranks, flags } = setup();
+	const rec = registerDelivered(store, { createdBy: "ma1", params: { businessDate: "2026-12-10", regionCode: "A" } });
+	// Non-creator admin starts 固化; rankFor() is re-read INSIDE publishVerified's
+	// transaction — flip the rank while the verify round is in flight.
+	const originalRunVersion = service["opts"].runVersion;
+	let flipped = false;
+	const svc = service;
+	svc["opts"].runVersion = async (input) => {
+		const r = await originalRunVersion(input);
+		if (!flipped) { flipped = true; ranks.admin1 = -1; } // revoke DURING verify
+		return r;
+	};
+	const d = await svc.handleAcceptance(`${rec.id} 固化`, { senderId: "admin1", rank: 2 }, { conversationId: "dt:group:g1" });
+	assert.match(d.reply, /固化未完成.*unauthorized/, "publish must refuse after mid-chain revocation");
+	assert.equal(bundles.stableId({ family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1") }), undefined,
+		"no pointer landed");
+	assert.equal(store.get(rec.id).publishedVersionId, null, "delivery not marked published");
+	// Recovery: re-enable and re-solidify on a fresh delivery works.
+	ranks.admin1 = 2;
+	flags.enabled = true;
+	const rec2 = registerDelivered(store, { createdBy: "ma1", params: { businessDate: "2026-12-10", regionCode: "A" } });
+	const d2 = await service.handleAcceptance(`${rec2.id} 固化`, { senderId: "admin1", rank: 2 }, { conversationId: "dt:group:g1" });
+	assert.match(d2.reply, /已验收并固化/);
+});
+
 test("contract mismatch falls back and releases the run pin", async () => {
 	const { store, bundles, service } = setup();
 	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });

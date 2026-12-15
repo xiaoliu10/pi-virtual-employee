@@ -280,9 +280,14 @@ export class VersionBundles {
    if (!this.verify(input.versionId)) return { ok: false, reason: "corrupted" };
    if (input.authorize() !== true) return { ok: false, reason: "unauthorized" };
    const p = this.pointer(input.family, input.scopeKey);
-   if (p) return { ok: false, reason: p.stable === input.versionId ? "already-stable" : "pointer-busy" };
+   if (p && p.stable === input.versionId) return { ok: false, reason: "already-stable" };
+   // CRITICAL (review P1-1, run c61feb6c): restore ONLY clears the quarantine
+   // tombstone — it must NOT install a pointer. A restored version is NOT
+   // published; the caller re-verifies it and lands it through
+   // publishVerified (expectedStableId:null inserts the first-version
+   // pointer atomically). Installing a pointer here made unverified content
+   // instantly selectable by business runs.
    this.db.prepare("UPDATE rsi_versions SET quarantined=0 WHERE id=?").run(input.versionId);
-   this.db.prepare("INSERT INTO rsi_version_pointers(family,scope,stable) VALUES(?,?,?)").run(v.family, v.scopeKey, v.id);
    return { ok: true };
   });
  }
