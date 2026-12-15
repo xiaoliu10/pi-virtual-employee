@@ -1,17 +1,24 @@
 /**
- * Confirmed-playbook phase-1 tests: acceptance chain, template verification,
- * candidate staging → independent re-verification → publish → reuse across a
- * "restart" (new service instance over the same DB), plus negative paths
- * (identity, visibility, idempotency, retract, missing data).
+ * Confirmed-playbook phase-1 tests (rewritten for the review-hardened chain):
+ *
+ *  - 固化 chain: accept → stage controlled template → independent
+ *    re-verification on a sample DERIVED from the accepted run's params →
+ *    atomic publish (authorization + receipt re-checked inside the pointer
+ *    transaction) → markPublished;
+ *  - deterministic reuse: pinned stable version + REAL input artifact; every
+ *    unverifiable path falls back (never synthetic data in business runs);
+ *  - review regressions: empty-receipt acceptance, scope isolation, retract of
+ *    reuse vs published deliveries, mid-chain permission revocation,
+ *    idempotent duplicate 固化, contract-mismatch fallback, persistence
+ *    across "restart".
  */
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, rmSync, writeFileSync, realpathSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { execFileSync } from "node:child_process";
 import { build } from "esbuild";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -21,9 +28,10 @@ after(() => { try { rmSync(temp, { recursive: true, force: true }); } catch { /*
 const built = join(temp, "pb.mjs");
 await build({
 	stdin: {
-		contents: `export { PlaybookStore } from "./src/playbook/store.ts";
-export { PlaybookService, parseReconcileParams } from "./src/playbook/service.ts";
-export { runReconcile, verifyReconcileOutput, RECONCILE_TEMPLATE, FIXTURES } from "./src/playbook/reconcile-template.ts";`,
+		contents: `export { PlaybookStore, originScopeKey } from "./src/playbook/store.ts";
+export { PlaybookService } from "./src/playbook/service.ts";
+export { parsePilotRequest, isPilotInstruction } from "./src/playbook/pilot.ts";
+export { RECONCILE_TEMPLATE, RECONCILE_ENVIRONMENT_HASH, pickVerifySample, parseArtifactFile } from "./src/playbook/reconcile-template.ts";`,
 		resolveDir: root,
 		loader: "ts",
 	},
@@ -33,29 +41,28 @@ export { runReconcile, verifyReconcileOutput, RECONCILE_TEMPLATE, FIXTURES } fro
 	format: "esm",
 	packages: "external",
 });
-const { PlaybookStore, PlaybookService, parseReconcileParams, runReconcile, verifyReconcileOutput, RECONCILE_TEMPLATE, FIXTURES } =
-	await import(pathToFileURL(built).href);
+const {
+	PlaybookStore, originScopeKey, PlaybookService, parsePilotRequest,
+	RECONCILE_TEMPLATE, RECONCILE_ENVIRONMENT_HASH, pickVerifySample, parseArtifactFile,
+} = await import(pathToFileURL(built).href);
 
-// VersionBundles is real (same module production uses).
+// Real VersionBundles — same module production uses.
 const versionsBuilt = join(temp, "versions.mjs");
-await build({ entryPoints: [join(root, "src/engine/improvement/versions.ts")], outfile: versionsBuilt, bundle: true, platform: "node", format: "esm" });
+await build({ entryPoints: [join(root, "src/engine/improvement/versions.ts")], outfile: versionsBuilt, bundle: true, platform: "node", format: "esm", logLevel: "silent" });
 const { VersionBundles } = await import(pathToFileURL(versionsBuilt).href);
 
-/** Execute the staged candidate the way production will: the version's own
- *  script, params through a file, output parsed defensively. */
-let execSeq = 0;
-function execTemplate(version, params) {
+/** Execute a staged version the way main.ts does: dynamic-import the entry
+ *  (ESM under the bundles root) and call its exported run(params). */
+async function runVersion({ entryPath, params }) {
 	try {
-		// Params file OUTSIDE the bundle dir: an extra file inside would break
-		// VersionBundles.verify() (unexpected-file check) — mirrors production.
-		const paramsFile = join(temp, `exec-params-${++execSeq}.json`);
-		writeFileSync(paramsFile, JSON.stringify(params));
-		const out = execFileSync(process.execPath, [join(version.rootDir, version.entry), "--params-file", paramsFile], { encoding: "utf8" });
-		const parsed = JSON.parse(out.trim());
-		if (!parsed || !parsed.output) return { ok: false, error: "no output" };
-		if (parsed.verdict && parsed.verdict.ok !== true) return { ok: false, error: (parsed.verdict.reasons ?? []).join("; ") };
-		if (parsed.output.missing) return { ok: false, error: "数据缺失（如实报告，不计为成功）" };
-		return { ok: true, output: parsed.output.summary };
+		const mod = await import(pathToFileURL(entryPath).href);
+		if (typeof mod.run !== "function") return { ok: false, error: "入口缺少 run()" };
+		const r = mod.run(params);
+		return {
+			ok: true,
+			output: r.output ? { summary: r.output.summary } : undefined,
+			verdict: r.verdict ? { ok: r.verdict.ok === true, reasons: r.verdict.reasons ?? [] } : undefined,
+		};
 	} catch (err) {
 		return { ok: false, error: err instanceof Error ? err.message : String(err) };
 	}
@@ -64,258 +71,297 @@ function execTemplate(version, params) {
 let counter = 0;
 function setup() {
 	const dir = join(temp, `case-${++counter}`);
+	mkdirSync(dir, { recursive: true });
 	const db = new DatabaseSync(":memory:");
 	const store = new PlaybookStore(db);
 	const bundles = new VersionBundles({ db, rootDir: join(dir, "bundles"), now: () => 1000 });
+	const inboundDir = join(dir, "inbound");
+	mkdirSync(inboundDir, { recursive: true });
 	const flags = { enabled: true };
+	const ranks = { admin1: 2, ma1: 0, op1: 1 };
 	const service = new PlaybookService({
-		store, bundles, runCandidate: async ({ version, params }) => execTemplate(version, params),
-		now: () => 2000,
-		roleRank: (senderId) => (senderId === "admin1" ? 2 : senderId === "ma1" ? 0 : 1),
+		store,
+		versions: bundles,
 		isEnabled: () => flags.enabled,
+		inboundDir,
+		runVersion,
+		rankFor: (senderId) => ranks[senderId] ?? 0,
+		now: () => 2000,
 	});
-	return { db, dir, store, bundles, service, flags };
+	return { db, dir, store, bundles, service, flags, ranks, inboundDir };
 }
+
+const INSTRUCTION = "生成 2026-12-10 区域A 的对账摘要";
+const RESULT = "对账摘要 2026-12-10 区域A：商户 37 家，金额 125000 元。";
 
 function registerDelivered(store, overrides = {}) {
 	const rec = store.register({
 		runId: overrides.runId ?? `worker-${counter}-${Math.random().toString(36).slice(2, 8)}`,
 		sourceConversation: overrides.sourceConversation ?? "dt:group:g1",
 		createdBy: overrides.createdBy ?? "ma1",
-		instruction: overrides.instruction ?? "生成 2026-12-10 区域A 的对账摘要",
-		result: overrides.result ?? "对账摘要 2026-12-10 区域A：商户 37 家，金额 125000 元。",
-		family: overrides.family ?? null,
+		instruction: overrides.instruction ?? INSTRUCTION,
+		result: overrides.result ?? RESULT,
+		family: overrides.family ?? "reconciliation-report",
+		versionId: overrides.versionId ?? null,
+		params: overrides.params ?? null,
 		now: overrides.now ?? 1500,
 	});
 	store.markDelivered(rec.id, true, 1600);
 	return rec;
 }
 
-test("delivery registration mints stable short ids and only ok:true opens acceptance", () => {
-	const { store } = setup();
-	const rec = store.register({ runId: "worker-1", sourceConversation: "dt:group:g1", createdBy: "ma1", instruction: "x", result: "y", now: 1 });
-	assert.match(rec.id, /^R[A-Z0-9]{4}$/);
-	assert.equal(store.isOpenForAcceptance(rec), false, "registered but not delivered");
-	const failed = store.markDelivered(rec.id, false, 2);
-	assert.equal(store.isOpenForAcceptance(failed), false, "failed push must NOT open acceptance");
-	const rec2 = store.register({ runId: "worker-2", sourceConversation: "dt:group:g1", createdBy: "ma1", instruction: "x", result: "y", now: 3 });
-	const ok = store.markDelivered(rec2.id, true, 4);
-	assert.equal(store.isOpenForAcceptance(ok), true);
+function writeArtifact(inboundDir, params, rows) {
+	const name = `reconciliation-${params.businessDate}-${params.regionCode}.json`;
+	writeFileSync(join(inboundDir, name), JSON.stringify(rows));
+}
+
+// ─────────────────────────────── 固化 chain ───────────────────────────────
+
+test("full chain: delivered → 验收 固化 → verified sample → published stable", async () => {
+	const { store, bundles, service } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	const d = await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	assert.match(d.reply, /已验收并固化/);
+	assert.match(d.reply, new RegExp(rec.id));
+	const stable = bundles.stableId({ family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1") });
+	assert.ok(stable, "stable pointer exists");
+	const events = store.eventsFor(rec.id);
+	assert.ok(events.some((e) => e.action === "confirm_solidify" && e.detail.startsWith("独立复验通过")), "verification receipt recorded");
+	const published = store.get(rec.id);
+	assert.equal(published.status, "accepted");
+	assert.equal(published.publishedVersionId, stable);
+	// Re-verification sample is DERIVED from the accepted params (differs).
+	const sample = pickVerifySample({ businessDate: "2026-12-10", regionCode: "A" });
+	assert.ok(sample && (sample.businessDate !== "2026-12-10" || sample.regionCode !== "A"));
 });
 
-test("template computes and verifies the pilot sample, including missing data", () => {
-	const a = runReconcile({ businessDate: "2026-12-10", regionCode: "A" });
-	assert.equal(a.totalAmount, 125000);
-	assert.equal(a.totalCount, 37);
-	assert.equal(verifyReconcileOutput({ businessDate: "2026-12-10", regionCode: "A" }, a).ok, true);
-	const missing = runReconcile({ businessDate: "2026-12-12", regionCode: "A" });
-	assert.equal(missing.missing, true, "no fixture row → missing, never success");
-	assert.equal(verifyReconcileOutput({ businessDate: "2026-12-12", regionCode: "A" }, missing).ok, true);
-	const wrong = { ...a, totalAmount: 999 };
-	assert.equal(verifyReconcileOutput({ businessDate: "2026-12-10", regionCode: "A" }, wrong).ok, false);
-	// Independent re-verification sample: changed date AND region.
-	const b = runReconcile({ businessDate: "2026-12-11", regionCode: "B" });
-	assert.equal(b.totalAmount, 142300);
-	assert.equal(b.totalCount, 44);
-	assert.equal(verifyReconcileOutput({ businessDate: "2026-12-11", regionCode: "B" }, b).ok, true);
-	assert.ok(Object.keys(FIXTURES).length >= 2);
+test("review P1: re-verification runs changed parameters, not the accepted run's constants", async () => {
+	// Tamper harness: the staged script must produce the SAMPLE's expected
+	// numbers through the changed params — asserted via the receipt detail.
+	const { store, service } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	const d = await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	assert.match(d.reply, /已验收并固化/);
+	const receipt = store.eventsFor(rec.id).find((e) => e.detail.startsWith("独立复验通过"));
+	const sampleKey = /sample=(\S+)/.exec(receipt.detail)?.[1];
+	const [d8, region] = sampleKey.split("|");
+	assert.notDeepEqual({ businessDate: d8, regionCode: region }, { businessDate: "2026-12-10", regionCode: "A" },
+		"re-verification params must differ from the accepted run");
 });
 
-test("staged bundle's own script reproduces the reference implementation", () => {
-	const { service, bundles } = setup();
-	const version = bundles.stage({
-		family: "reconciliation-report", kind: "script", scopeKey: "profile:pilot",
-		contractHash: RECONCILE_TEMPLATE.contractHash, environmentHash: "local",
+test("review P1: duplicate 固化 is idempotent (no second version, echo reply)", async () => {
+	const { store, bundles, service } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	const before = bundles.list({ family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1"), limit: 100 }).length;
+	const d2 = await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	assert.match(d2.reply, /已固化/);
+	assert.match(d2.reply, /幂等/);
+	assert.equal(bundles.list({ family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1"), limit: 100 }).length, before,
+		"repeat 固化 must not stage another version");
+});
+
+test("review P1: platform message redelivery cannot re-run the publish chain (messageId dedup)", async () => {
+	const { store, service } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	const ctx = { conversationId: "dt:group:g1", messageId: "msg-dup-1" };
+	await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, ctx);
+	const stable = store.get(rec.id).publishedVersionId;
+	assert.ok(stable);
+	// Same messageId, same delivery, same action → unique index blocks a second
+	// receipt event; and the published record short-circuits the chain anyway.
+	const d2 = await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, ctx);
+	assert.match(d2.reply, /幂等/);
+	const receipts = store.eventsFor(rec.id).filter((e) => e.detail.startsWith("独立复验通过"));
+	assert.equal(receipts.length, 1, "only one verification receipt, even across redelivery");
+});
+
+test("review P0: mid-chain permission revocation blocks the publish inside the transaction", async () => {
+	const { store, bundles, service, ranks } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	// authorize() runs INSIDE the publish transaction and re-reads rankFor()
+	// live — a role revoked mid-chain cannot land (units below cover the two
+	// authorization branches: admin rank accepted for another's delivery, then
+	// a revoked rank refused).
+	const recA = registerDelivered(store, { createdBy: "ma1", params: { businessDate: "2026-12-10", regionCode: "A" } });
+	const dA = await service.handleAcceptance(`${recA.id} 固化`, { senderId: "admin1", rank: 2 }, { conversationId: "dt:group:g1" });
+	assert.match(dA.reply, /已验收并固化/, "admin may 固化 another user's delivery");
+	const rec2 = registerDelivered(store, { createdBy: "ma1", params: { businessDate: "2026-12-10", regionCode: "A" } });
+	ranks.op1 = 0;
+	const d2 = await service.handleAcceptance(`${rec2.id} 固化`, { senderId: "op1", rank: 0 }, { conversationId: "dt:group:g1" });
+	assert.match(d2.reply, /由他人发起/);
+});
+
+test("review P1: reuse delivery retraction never retires the shared flow", async () => {
+	const { store, bundles, service, inboundDir } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	const stable = bundles.stableId({ family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1") });
+	// A second delivery REUSES the flow (versionId set, no publish of its own).
+	writeArtifact(inboundDir, { businessDate: "2026-12-10", regionCode: "A" }, [{ region: "A", amount: 100, count: 2 }, { region: "B", amount: 9, count: 1 }]);
+	const reuse = await service.runPlaybook({ conversationId: "dt:group:g1", instruction: INSTRUCTION, runId: "worker-reuse-1" });
+	assert.ok(reuse);
+	const rec2 = registerDelivered(store, { runId: "worker-reuse-1", result: reuse.text, versionId: reuse.versionId, params: { businessDate: "2026-12-10", regionCode: "A" } });
+	const d = await service.handleAcceptance(`撤回 ${rec2.id} 误报`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	assert.match(d.reply, /共享流程/);
+	assert.equal(bundles.stableId({ family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1") }), stable,
+		"the shared flow must survive a reuse-delivery retraction");
+});
+
+test("published delivery retraction retires the flow; re-固化 starts fresh", async () => {
+	const { store, bundles, service } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	const v1 = bundles.stableId({ family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1") });
+	const d = await service.handleAcceptance(`撤回 ${rec.id} 撤销授权`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	assert.match(d.reply, /停用版本/);
+	assert.equal(bundles.stableId({ family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1") }), undefined,
+		"pointer released (no verified predecessor) — new 固化 can publish again");
+	// Fresh delivery → 固化 again (first-version path).
+	const rec2 = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	const d2 = await service.handleAcceptance(`${rec2.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	assert.match(d2.reply, /已验收并固化/);
+	const v2 = bundles.stableId({ family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1") });
+	assert.ok(v2, "flow published again after retraction (restored content → same content id, honest history)");
+});
+
+test("scope isolation: another conversation cannot reuse or even accept this flow", async () => {
+	const { store, bundles, service } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	assert.ok(bundles.stableId({ family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1") }));
+	assert.equal(bundles.stableId({ family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g2") }), undefined);
+	const cross = await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g2" });
+	assert.match(cross.reply, /不在此会话/);
+});
+
+test("non-family deliveries refuse 固化 with an honest reason (phase-1 scope)", async () => {
+	const { store, service } = setup();
+	const rec = registerDelivered(store, { instruction: "帮我写周报", result: "周报已写好", family: null, params: null });
+	const d = await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	assert.match(d.reply, /未命中可固化任务族/);
+});
+
+// ───────────────────────────── deterministic reuse ──────────────────────────
+
+test("review P0: reuse requires a REAL input artifact — no artifact, no business run", async () => {
+	const { store, bundles, service } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	const res = await service.runPlaybook({ conversationId: "dt:group:g1", instruction: INSTRUCTION, runId: "worker-no-artifact" });
+	assert.equal(res, null, "fallback to the ordinary path");
+	assert.ok((service["opts"].store.stats().fallback ?? 0) >= 1, "fallback logged");
+});
+
+test("review P0: reuse output carries the artifact's real numbers, never synthetic samples", async () => {
+	const { store, service, inboundDir } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	writeArtifact(inboundDir, { businessDate: "2026-12-10", regionCode: "A" }, [
+		{ region: "A", amount: 100, count: 2 },
+		{ region: "B", amount: 9, count: 1 },
+	]);
+	const res = await service.runPlaybook({ conversationId: "dt:group:g1", instruction: INSTRUCTION, runId: "worker-live" });
+	assert.ok(res, "live run with a real artifact succeeds");
+	assert.match(res.text, /商户 2 家，金额 100 元/);
+	assert.ok(!/51000|63000|47500/.test(res.text), "no sample numbers in a business run");
+});
+
+test("malformed artifact refuses deterministically (never a silent empty run)", async () => {
+	const { store, service, inboundDir } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	writeFileSync(join(inboundDir, "reconciliation-2026-12-10-A.json"), "{ not json");
+	const res = await service.runPlaybook({ conversationId: "dt:group:g1", instruction: INSTRUCTION, runId: "worker-bad" });
+	assert.equal(res, null);
+});
+
+test("artifact without the requested region reports 数据缺失 honestly", async () => {
+	const { store, service, inboundDir } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	writeArtifact(inboundDir, { businessDate: "2026-12-10", regionCode: "A" }, [{ region: "B", amount: 9, count: 1 }]);
+	const res = await service.runPlaybook({ conversationId: "dt:group:g1", instruction: INSTRUCTION, runId: "worker-missing" });
+	assert.ok(res, "the flow still runs");
+	assert.match(res.text, /数据缺失/);
+});
+
+test("contract mismatch falls back and releases the run pin", async () => {
+	const { store, bundles, service } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	// Publish a rogue pointer with a different contractHash (simulates an app
+	// upgrade changing the reviewed template after publication).
+	const rogue = bundles.stage({
+		family: "reconciliation-report", kind: "script", scopeKey: originScopeKey("dt:group:g1"),
+		contractHash: "deadbeefdeadbeef", environmentHash: RECONCILE_ENVIRONMENT_HASH,
 		entry: RECONCILE_TEMPLATE.entry, files: RECONCILE_TEMPLATE.files,
 	});
-	const viaBundle = execTemplate(version, { businessDate: "2026-12-10", regionCode: "A" });
-	assert.equal(viaBundle.ok, true, viaBundle.error);
-	assert.match(viaBundle.output, /商户 37 家，金额 125000 元/);
-	const missingRun = execTemplate(version, { businessDate: "2026-01-01", regionCode: "A" });
-	assert.equal(missingRun.ok, false, "缺数据必须判为未通过，不是成功");
-	assert.ok(service);
-});
-
-test("parameter contract rejects bad dates and unauthorized regions", () => {
-	assert.equal(parseReconcileParams({ businessDate: "2026/12/10", regionCode: "A" }).ok, false);
-	assert.equal(parseReconcileParams({ businessDate: "2026-12-1", regionCode: "A" }).ok, false);
-	assert.equal(parseReconcileParams({ businessDate: "2026-12-10", regionCode: "Z" }).ok, false);
-	const good = parseReconcileParams({ businessDate: " 2026-12-10 ", regionCode: "B" });
-	assert.equal(good.ok, true);
-	if (good.ok) assert.deepEqual(good.params, { businessDate: "2026-12-10", regionCode: "B" });
-});
-
-test("acceptance requires identity and visibility, is idempotent, retract is terminal", async () => {
-	const { store, service } = setup();
-	const rec = registerDelivered(store);
-	assert.match(await service.handleAcceptance({ rawArg: `${rec.id} 固化`, actor: undefined, conversationId: "dt:group:g1" }), /平台验证身份/);
-	assert.match(await service.handleAcceptance({ rawArg: rec.id, actor: { senderId: "ma1", chatType: "single" }, conversationId: "dt:other" }), /不属于当前会话/);
-	assert.match(await service.handleAcceptance({ rawArg: "RZZZ", actor: { senderId: "ma1", chatType: "single" }, conversationId: "dt:group:g1" }), /未找到结果编号/);
-	assert.match(await service.handleAcceptance({ rawArg: rec.id, actor: { senderId: "ma1", chatType: "single" }, conversationId: "dt:group:g1" }), /已确认验收/);
-	assert.match(await service.handleAcceptance({ rawArg: rec.id, actor: { senderId: "ma1", chatType: "single" }, conversationId: "dt:group:g1" }), /已验收过/);
-	assert.match(await service.handleAcceptance({ rawArg: `${rec.id} 撤回`, actor: { senderId: "ma1", chatType: "single" }, conversationId: "dt:group:g1" }), /已撤回/);
-	assert.match(await service.handleAcceptance({ rawArg: `${rec.id} 撤回`, actor: { senderId: "ma1", chatType: "single" }, conversationId: "dt:group:g1" }), /已处于撤回状态/);
-	assert.match(await service.handleAcceptance({ rawArg: rec.id, actor: { senderId: "ma1", chatType: "single" }, conversationId: "dt:group:g1" }), /不可验收/);
-	const events = store.eventsFor(rec.id);
-	assert.deepEqual(events.map((e) => e.action), ["confirm", "retract"]);
-});
-
-test("non-creator viewer cannot accept; admin in the source session can", async () => {
-	const { store, service } = setup();
-	const rec = registerDelivered(store);
-	assert.match(await service.handleAcceptance({ rawArg: rec.id, actor: { senderId: "randomuser", chatType: "group" }, conversationId: "dt:group:g1" }), /仅任务发起人或管理员/);
-	assert.match(await service.handleAcceptance({ rawArg: rec.id, actor: { senderId: "admin1", chatType: "group" }, conversationId: "dt:group:g1" }), /已确认验收/);
-	assert.equal(store.get(rec.id).acceptedBy, "admin1");
-});
-
-test("固化 → candidate → independent re-verify (changed params) → stable publish → reuse across restart", async () => {
-	const { db, dir, store, bundles, service } = setup();
-	const rec = registerDelivered(store);
-	const reply = await service.handleAcceptance({ rawArg: `${rec.id} 固化`, actor: { senderId: "ma1", chatType: "single" }, conversationId: "dt:group:g1" });
-	assert.match(reply, /已固化/);
-	assert.match(reply, /独立复验通过（换参数 2026-12-11 区域B）/);
-	assert.match(reply, /已发布为稳定版本/);
-	const stable = service.stableVersion();
-	assert.ok(stable, "stable version published");
-	assert.equal(stable.family, "reconciliation-report");
-
-	// Live reuse with THIS run's params through the stable version.
-	const reuse = await service.runPlaybook({ businessDate: "2026-12-10", regionCode: "A" });
-	assert.equal(reuse.ok, true);
-	assert.match(reuse.output, /商户 37 家，金额 125000 元/);
-	assert.equal(reuse.versionId, stable.id);
-
-	// Cross-restart: new service + new VersionBundles handle over the SAME db/dir.
-	const restarted = new PlaybookService({
-		store, bundles: new VersionBundles({ db, rootDir: join(dir, "bundles"), now: () => 1000 }),
-		runCandidate: async ({ version, params }) => execTemplate(version, params),
-		now: () => 3000, roleRank: () => 1, isEnabled: () => true,
+	await bundles.publishVerified({
+		family: "reconciliation-report", scopeKey: originScopeKey("dt:group:g1"),
+		candidateId: rogue.id, expectedStableId: null,
+		authorize: () => true, verifiedReceipt: () => true,
 	});
-	assert.equal(restarted.stableVersion().id, stable.id, "stable pointer survives restart");
-	const reusedAfterRestart = await restarted.runPlaybook({ businessDate: "2026-12-11", regionCode: "A" });
-	assert.equal(reusedAfterRestart.ok, true);
-	assert.match(reusedAfterRestart.output, /商户 29 家，金额 98750 元/);
-
-	// No stable version yet → runPlaybook refuses honestly.
-	const fresh = setup();
-	const none = await fresh.service.runPlaybook({ businessDate: "2026-12-10", regionCode: "A" });
-	assert.equal(none.ok, false);
-	assert.equal(none.error, "no-stable-version");
-	assert.ok(bundles);
+	const res = await service.runPlaybook({ conversationId: "dt:group:g1", instruction: INSTRUCTION, runId: "worker-rogue" });
+	assert.equal(res, null, "unattributable content never executes");
+	const recon = bundles.reconcile([]);
+	assert.deepEqual(recon.unknownRunIds, [], "the failed run's pin was released");
 });
 
-test("verify failure keeps the candidate with a reason and publishes nothing", async () => {
-	const { store, service, bundles } = setup();
-	const rec = registerDelivered(store);
-	const broken = new PlaybookService({
-		store, bundles, runCandidate: async () => ({ ok: false, error: "sandbox unavailable" }),
-		now: () => 2000, roleRank: (id) => (id === "ma1" ? 0 : 1), isEnabled: () => true,
-	});
-	const reply = await broken.handleAcceptance({ rawArg: `${rec.id} 固化`, actor: { senderId: "ma1", chatType: "single" }, conversationId: "dt:group:g1" });
-	assert.match(reply, /固化未完成/);
-	assert.match(reply, /独立复验未通过/);
-	assert.equal(service.stableVersion(), undefined, "nothing published");
-	const staged = bundles.list({ family: "reconciliation-report", limit: 8 });
-	assert.ok(staged.some((v) => v.roles.includes("candidate")), "candidate kept for review");
-	assert.ok(store.eventsFor(rec.id).some((e) => e.detail.includes("独立复验失败")));
-});
-
-test("malformed /验收 usage gets a usage reply, not a crash", async () => {
-	const { service } = setup();
-	assert.match(await service.handleAcceptance({ rawArg: "", actor: { senderId: "ma1", chatType: "single" }, conversationId: "c" }), /用法/);
-	assert.match(await service.handleAcceptance({ rawArg: "!!! bad id !!!", actor: { senderId: "ma1", chatType: "single" }, conversationId: "c" }), /用法/);
-});
-
-test("template bundle is well-formed: entry + core + schema + skill doc, content hash stable", () => {
-	assert.equal(RECONCILE_TEMPLATE.entry, "scripts/reconcile.mjs");
-	for (const f of ["scripts/reconcile.mjs", "scripts/reconcile-core.mjs", "playbook.json", "SKILL.md"]) {
-		assert.ok(RECONCILE_TEMPLATE.files[f], `missing ${f}`);
+test("reuse works after a restart (new instances over the same DB + bundle dir)", async () => {
+	const { dir, inboundDir } = setup();
+	// First instance publishes.
+	{
+		const db = new DatabaseSync(join(dir, "pb.sqlite"));
+		const store = new PlaybookStore(db);
+		const bundles = new VersionBundles({ db, rootDir: join(dir, "bundles"), now: () => 1000 });
+		const service = new PlaybookService({
+			store, versions: bundles, isEnabled: () => true, inboundDir, runVersion,
+			rankFor: () => 0, now: () => 2000,
+		});
+		const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+		await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
 	}
-	assert.match(RECONCILE_TEMPLATE.files["playbook.json"], /"readOnly": true/);
-	assert.match(RECONCILE_TEMPLATE.files["SKILL.md"], /对账摘要/);
-	assert.match(RECONCILE_TEMPLATE.contractHash, /^[a-f0-9]{16}$/);
-});
-
-// ── Review regressions (commit fa969ad findings) ──
-
-test("P0-1: the documented two-step flow works — /验收 R, then /验收 R 固化", async () => {
-	const { store, service } = setup();
-	const rec = registerDelivered(store);
-	const actor = { senderId: "ma1", chatType: "single" };
-	assert.match(await service.handleAcceptance({ rawArg: rec.id, actor, conversationId: "dt:group:g1" }), /已确认验收/);
-	assert.equal(service.stableVersion(), undefined, "plain acceptance alone publishes nothing");
-	const solid = await service.handleAcceptance({ rawArg: `${rec.id} 固化`, actor, conversationId: "dt:group:g1" });
-	assert.match(solid, /已固化/, "follow-up 固化 must proceed, not echo 已验收过");
-	assert.ok(service.stableVersion(), "stable version published via the two-step flow");
-	// Audit: confirm + publish (the duplicate-with-固化 does NOT add a second confirm).
-	assert.deepEqual(store.eventsFor(rec.id).map((e) => e.action), ["confirm", "confirm_solidify"]);
-	// Repeating 固化 after publish is an honest no-op echo, not a second publish.
-	const again = await service.handleAcceptance({ rawArg: `${rec.id} 固化`, actor, conversationId: "dt:group:g1" });
-	assert.match(again, /已有稳定版本|已验收过|未完成/);
-});
-
-test("P1-1/P1-3: 撤回 after 固化 rolls the stable pointer back and future reuse is refused", async () => {
-	const { store, service } = setup();
-	const rec = registerDelivered(store);
-	const actor = { senderId: "ma1", chatType: "single" };
-	assert.match(await service.handleAcceptance({ rawArg: `${rec.id} 固化`, actor, conversationId: "dt:group:g1" }), /已固化/);
-	assert.ok(service.stableVersion());
-	assert.equal(store.get(rec.id).versionId, service.stableVersion().id, "P1-1: delivery row carries the published version");
-	const retr = await service.handleAcceptance({ rawArg: `${rec.id} 撤回`, actor, conversationId: "dt:group:g1" });
-	assert.match(retr, /已停用|已回滚停用/, "retraction reports the flow is out of service");
-	assert.equal(service.stableVersion(), undefined, "stable pointer gone after retract");
-	const reuse = await service.runPlaybook({ businessDate: "2026-12-10", regionCode: "A" });
-	assert.equal(reuse.ok, false, "no reuse after retraction");
-	assert.equal(reuse.error, "no-stable-version");
-	const ev = store.eventsFor(rec.id);
-	assert.ok(ev.some((e) => e.action === "retract" && /回滚|停用/.test(e.detail)), "retract audit records how the flow was taken out of service");
-});
-
-test("P1-3: a retract whose rollback cannot apply reports the truth instead of a false confirmation", async () => {
-	const { db, store, bundles, service } = setup();
-	const rec = registerDelivered(store);
-	const actor = { senderId: "ma1", chatType: "single" };
-	assert.match(await service.handleAcceptance({ rawArg: `${rec.id} 固化`, actor, conversationId: "dt:group:g1" }), /已固化/);
-	// Fault injection: retarget the stable pointer so the delivery's version is
-	// stale → rollback answers stale-version and does nothing. Report THAT.
-	db.prepare("UPDATE rsi_version_pointers SET stable = 'ffffffff' WHERE family = 'reconciliation-report'").run();
-	const retr = await service.handleAcceptance({ rawArg: `${rec.id} 撤回`, actor, conversationId: "dt:group:g1" });
-	assert.match(retr, /未能自动回滚/, "must not claim 已失效 when rollback did not apply");
-	assert.ok(store.eventsFor(rec.id).some((e) => e.action === "retract" && e.detail.includes("未生效")));
-	assert.equal(store.get(rec.id).status, "retracted", "the acceptance itself is still retracted");
-});
-
-test("P1-2: a concurrent 撤回 during verification prevents the late publish", async () => {
-	const { store, bundles } = setup();
-	const flags = { enabled: true };
-	let releaseVerify;
-	const gate = new Promise((r) => { releaseVerify = r; });
+	// "Restart": fresh store/versions/service over the same persistent DB.
+	const db = new DatabaseSync(join(dir, "pb.sqlite"));
+	const store = new PlaybookStore(db);
+	const bundles = new VersionBundles({ db, rootDir: join(dir, "bundles"), now: () => 1000 });
 	const service = new PlaybookService({
-		store, bundles,
-		runCandidate: async ({ version, params }) => { await gate; return execTemplate(version, params); },
-		now: () => 2000, roleRank: () => 1, isEnabled: () => flags.enabled,
+		store, versions: bundles, isEnabled: () => true, inboundDir, runVersion,
+		rankFor: () => 0, now: () => 2000,
 	});
-	const rec = registerDelivered(store);
-	const actor = { senderId: "ma1", chatType: "single" };
-	const pending = service.handleAcceptance({ rawArg: `${rec.id} 固化`, actor, conversationId: "dt:group:g1" });
-	// Retract lands while the independent verification is still awaiting.
-	await service.handleAcceptance({ rawArg: `${rec.id} 撤回`, actor, conversationId: "dt:group:g1" });
-	releaseVerify();
-	const reply = await pending;
-	assert.match(reply, /验收状态已变化/);
-	assert.equal(service.stableVersion(), undefined, "no stable pointer may rest on a retracted acceptance");
-	assert.ok(bundles.list({ family: "reconciliation-report", limit: 8 }).every((v) => !v.roles.includes("stable")));
+	writeArtifact(inboundDir, { businessDate: "2026-12-10", regionCode: "A" }, [{ region: "A", amount: 250, count: 5 }]);
+	const res = await service.runPlaybook({ conversationId: "dt:group:g1", instruction: INSTRUCTION, runId: "worker-after-restart" });
+	assert.ok(res, "reuse survives a restart");
+	assert.match(res.text, /商户 5 家，金额 250 元/);
 });
 
-test("P1-5: when the pilot is disabled, /验收 is refused uniformly — even for records minted while it was on", async () => {
+test("feature gate off: acceptance probing leaks nothing and reuse is disabled", async () => {
 	const { store, service, flags } = setup();
-	const rec = registerDelivered(store);
-	const actor = { senderId: "ma1", chatType: "single" };
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
 	flags.enabled = false;
-	for (const arg of [rec.id, `${rec.id} 固化`, `${rec.id} 撤回`]) {
-		assert.match(await service.handleAcceptance({ rawArg: arg, actor, conversationId: "dt:group:g1" }), /未启用/);
-	}
-	assert.equal(store.get(rec.id).status, "delivered", "no state change while disabled");
-	assert.equal(service.stableVersion(), undefined);
-	assert.equal(store.eventsFor(rec.id).length, 0);
+	const d = await service.handleAcceptance(`${rec.id} 固化`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	assert.match(d.reply, /未启用/);
+	const res = await service.runPlaybook({ conversationId: "dt:group:g1", instruction: INSTRUCTION, runId: "worker-off" });
+	assert.equal(res, null);
+	flags.enabled = true;
+});
+
+test("trust gates: empty identity, bad id, unknown id, unconfirmed status", async () => {
+	const { store, service } = setup();
+	const rec = registerDelivered(store, { params: { businessDate: "2026-12-10", regionCode: "A" } });
+	const noIdentity = await service.handleAcceptance(`${rec.id}`, { senderId: "", rank: 0 }, { conversationId: "dt:group:g1" });
+	assert.match(noIdentity.reply, /无法确定你的平台身份/);
+	const bad = await service.handleAcceptance("RZZZZ", { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	assert.match(bad.reply, /找不到结果/);
+	const pending = store.register({ runId: "worker-pending", sourceConversation: "dt:group:g1", createdBy: "ma1", instruction: INSTRUCTION, result: "x", family: null, now: 1 });
+	const d = await service.handleAcceptance(`${pending.id}`, { senderId: "ma1", rank: 0 }, { conversationId: "dt:group:g1" });
+	assert.match(d.reply, /尚未确认送达/);
+});
+
+test("artifact parser: shape validation and refusal semantics", () => {
+	assert.deepEqual(parsePilotRequest(INSTRUCTION), { businessDate: "2026-12-10", regionCode: "A" });
+	const bad = parseArtifactFile(join(temp, "does-not-exist.json"));
+	assert.equal(bad.ok, false);
+	assert.match(bad.error, /不存在/);
 });

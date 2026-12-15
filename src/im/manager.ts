@@ -51,7 +51,9 @@ export interface AdapterDeps {
 	 * Absent ⇒ /验收 answers with a not-enabled notice (the command never reaches
 	 * the model, so a disabled pilot cannot be talked into semi-acceptance).
 	 */
-	playbook?: { handleAcceptance(input: { rawArg: string; actor: InboundActor | undefined; conversationId: string }): Promise<string> };
+	playbook?: {
+		handleAcceptance(rawArg: string, actor: InboundActor | undefined, ctx: { conversationId: string; messageId?: string }): Promise<{ reply: string }>;
+	};
 }
 
 /**
@@ -700,11 +702,10 @@ export class IMAdapterManager {
 				// long in-flight turn must not swallow or delay it.
 				if (inbound?.name === "accept") {
 					if (!this.deps?.playbook) return "验收功能未启用（管理员可在设置中开启流程试点）。";
-					return this.deps.playbook.handleAcceptance({
-						rawArg: inbound.arg ?? "",
-						actor: msg.actor,
+					return this.deps.playbook.handleAcceptance(inbound.arg ?? "", msg.actor, {
 						conversationId: msg.conversationId,
-					});
+						messageId: msg.messageId,
+					}).then((d) => d.reply);
 				}
 				if (inbound?.name === "stop") {
 					const aborted = this.engine.abortSession(msg.conversationId);

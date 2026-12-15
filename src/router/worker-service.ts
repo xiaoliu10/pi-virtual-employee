@@ -737,7 +737,15 @@ export class WorkerService<Session> {
 			}
 			if (pb) {
 				console.log(`[worker] playbook reuse: task=${task.id} version=${(pb.versionId ?? '').slice(0, 8)}`);
-				await this.deliver(task, pb.text, { record: true, pb: { family: pb.family, versionId: pb.versionId } });
+				// Review P0-4: a task cancelled while the flow ran must not be
+				// delivered as if it were live work.
+				const stillRunning = this.store.get(task.id)?.status === "running";
+				if (stillRunning) await this.deliver(task, pb.text, { record: true, pb: { family: pb.family, versionId: pb.versionId } });
+				// Review P0 (slot leak): this early return bypasses the session
+				// finally below — the concurrency slot MUST be freed here or a
+				// maxConcurrent-limited worker queues forever.
+				this.active.delete(task.id);
+				void this.tick();
 				return;
 			}
 		}
@@ -877,13 +885,18 @@ export class WorkerService<Session> {
 			this.opts.onError?.(err);
 		}
 		if (deliveryId && this.opts.markDelivery) {
+			// Review P1 (empty receipt): acceptance opens ONLY on an explicit
+			// delivery receipt — ok:true, or the ledger saying this occurrence
+			// was already delivered (skipped). A channel that reports NOTHING
+			// (undefined / shapeless) leaves the row registered (送达待核对)
+			// instead of claiming a delivery nobody confirmed.
 			const r = pushed as { ok?: boolean; skipped?: boolean; uncertain?: boolean } | undefined;
 			try {
-				if (!pushThrew && r && r.uncertain === true) {
-					/* 送达状态不明：保持 registered（验收不开放），交人工核对 */
-				} else {
-					this.opts.markDelivery(deliveryId, !pushThrew && (!r || r.ok === true || r.skipped === true));
-				}
+				if (pushThrew) this.opts.markDelivery(deliveryId, false);
+				else if (r && r.uncertain === true) { /* 通道自报不确定：保持 registered（送达待核对） */ }
+				else if (r && (r.ok === true || r.skipped === true)) this.opts.markDelivery(deliveryId, true);
+				else if (r && r.ok === false) this.opts.markDelivery(deliveryId, false);
+				else console.warn(`[worker] delivery ${deliveryId}: push channel returned no receipt — acceptance stays closed (待核对)`);
 			} catch (err) {
 				this.opts.onError?.(err);
 			}

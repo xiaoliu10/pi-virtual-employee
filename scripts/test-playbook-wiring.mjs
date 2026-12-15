@@ -263,3 +263,93 @@ test("playbookRun throwing degrades to the ordinary path (never deadlocks)", asy
 	assert.equal(calls.sent, 1, "ordinary path after interception error");
 	assert.ok(errors.length >= 1);
 });
+
+// ── Review regressions (P0 slot leak / P1 unknown receipt / cancel guard) ──
+
+test("P0 slot leak: playbook interception frees the concurrency slot for the next task", async () => {
+	const db = new DatabaseSync(":memory:");
+	WorkerTaskStore.migrate(db);
+	const store = new WorkerTaskStore(db);
+	const pushed = [];
+	let sent = 0;
+	const service = new WorkerService(store, {
+		open: async (cid) => ({ cid }),
+		send: async () => { sent += 1; return { reply: "model path" }; },
+		push: async (cid, text) => { pushed.push(text); return { ok: true }; },
+		playbookRun: async (task) => task.instruction.includes("对账摘要")
+			? {
+				text: "对账摘要 2026-12-11 区域B：商户 44 家，金额 142300 元。",
+				family: "reconciliation-report",
+				versionId: "v1",
+			}
+			: null,
+		maxConcurrent: 1,
+		clock: { now: () => Date.now(), setTimeout: () => {} },
+	});
+	const w1 = service.spawn({ instruction: "生成 2026-12-11 区域B 的对账摘要", sourceConversation: "dt:group:g1", createdBy: "ma1" });
+	const w2 = service.spawn({ instruction: "另一个任务", sourceConversation: "dt:group:g1", createdBy: "ma1" });
+	service.start();
+	await flush();
+	assert.equal(store.get(w1.id).status, "done", "intercepted task settled");
+	assert.equal(store.get(w2.id).status, "done", "P0 regression: second task must NOT stay queued forever");
+	assert.equal(sent, 1, "only the fallback task took a model turn");
+});
+
+test("P1 unknown receipt (channel returns nothing) leaves the delivery 待核对", async () => {
+	const { service, marks } = wireHarness(undefined);
+	service.spawn({ instruction: "统计", sourceConversation: "dt:group:g1", createdBy: "ma1" });
+	service.start();
+	await flush();
+	assert.deepEqual(marks, [], "no receipt → no mark → acceptance stays closed");
+});
+
+test("ledger-skipped delivery (already delivered in a previous process) opens acceptance", async () => {
+	const { service, marks } = wireHarness({ skipped: true });
+	service.spawn({ instruction: "统计", sourceConversation: "dt:group:g1", createdBy: "ma1" });
+	service.start();
+	await flush();
+	assert.deepEqual(marks, [{ id: "RABC1", ok: true }]);
+});
+
+test("P0-4: a task cancelled before delivery is not pushed as if it were live work", async () => {
+	const db = new DatabaseSync(":memory:");
+	WorkerTaskStore.migrate(db);
+	const store = new WorkerTaskStore(db);
+	const pushed = [];
+	let sent = 0;
+	const service = new WorkerService(store, {
+		open: async (cid) => ({ cid }),
+		send: async () => { sent += 1; return { reply: "model path" }; },
+		push: async (cid, text) => { pushed.push(text); return { ok: true }; },
+		playbookRun: async (task) => {
+			store.cancelForEscape(task.source_conversation, task.created_by, "user /stop", Date.now());
+			return { text: "复用结果文本", family: "reconciliation-report", versionId: "v1" };
+		},
+		clock: { now: () => Date.now(), setTimeout: () => {} },
+	});
+	const w = service.spawn({ instruction: "生成 2026-12-11 区域B 的对账摘要", sourceConversation: "dt:group:g1", createdBy: "ma1" });
+	service.start();
+	await flush();
+	assert.equal(store.get(w.id).status, "cancelled");
+	assert.deepEqual(pushed, [], "cancelled work must not be delivered");
+	assert.equal(sent, 0);
+});
+
+// ── Pilot parse guards (design §4.2 排除场景) ──
+
+test("pilot parse rejects negated, planning, external-write and cross-system wordings", async () => {
+	for (const text of [
+		"不需要生成 2026-12-10 区域A 的对账摘要",
+		"把 2026-12-10 区域A 对账摘要写入数据库",
+		"计划把 2026-12-10 区域A 对账摘要做成方案",
+		"另一个系统也要生成 2026-12-10 区域A 对账摘要",
+	]) {
+		assert.equal(isPilotInstruction(text), false, text);
+		assert.equal(parsePilotRequest(text), null);
+	}
+});
+
+test("pilot parse still accepts the canonical wording and rejects calendar impossibilities", () => {
+	assert.deepEqual(parsePilotRequest("生成 2026-12-10 区域A 的对账摘要"), { businessDate: "2026-12-10", regionCode: "A" });
+	assert.equal(parsePilotRequest("生成 2026-02-30 区域A 的对账摘要"), null, "2026-02-30 does not exist");
+});

@@ -11,6 +11,7 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, screen, shell } from "e
 import { mkdir, readFile, writeFile, copyFile, readdir, rm } from "node:fs/promises";
 import { appendFileSync, existsSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import util from "node:util";
 import { runInstallTeardown } from "./install-cleanup.js";
 import { setConfiguredReportHosts } from "../src/im/credential-egress.js";
@@ -65,8 +66,8 @@ import { VersionBundles } from "../src/engine/improvement/versions.js";
 import { PlaybookStore } from "../src/playbook/store.js";
 import { PlaybookService } from "../src/playbook/service.js";
 import { PILOT_FAMILY } from "../src/playbook/types.js";
-import { RECONCILE_TEMPLATE, runReconcile, verifyReconcileOutput } from "../src/playbook/reconcile-template.js";
-import { isPilotInstruction, parsePilotRequest } from "../src/playbook/pilot.js";
+import { RECONCILE_TEMPLATE } from "../src/playbook/reconcile-template.js";
+
 import { createDirectoryImprovementHook } from "../src/engine/improvement/directory-adapter.js";
 import { createCatalogImprovementHook } from "../src/engine/improvement/catalog-adapter.js";
 import { createProcessObservationHook } from "../src/engine/improvement/process-observation-adapter.js";
@@ -507,19 +508,27 @@ async function main(): Promise<void> {
 	const playbookStore = new PlaybookStore(db);
 	const playbookService = new PlaybookService({
 		store: playbookStore,
-		bundles: improvementVersions,
-		now: () => Date.now(),
-		roleRank: (senderId) => ROLE_RANK[resolveRole(config, senderId)],
+		versions: improvementVersions,
 		isEnabled: () => { try { return config.all().general.playbook?.enabled === true; } catch { return false; } },
-		runCandidate: async ({ version, params }) => {
+		inboundDir: path.join(userData, "inbound"),
+		rankFor: (senderId) => ROLE_RANK[resolveRole(config, senderId)],
+		now: () => Date.now(),
+		// Phase-1 execution: dynamic-import the STAGED controlled-template entry
+		// and call its exported run(params). Content is attributed by contract
+		// hash (human-reviewed template ships with the app; model-generated
+		// scripts are out of scope until the slice-2 sandbox lands).
+		runVersion: async ({ version, entryPath, params }) => {
 			if (version.contractHash !== RECONCILE_TEMPLATE.contractHash) {
 				return { ok: false, error: "候选契约与已审模板不一致，拒绝执行" };
 			}
-			const output = runReconcile(params);
-			const verdict = verifyReconcileOutput(params, output);
-			if (!verdict.ok) return { ok: false, error: `验收不符: ${verdict.reasons.join("; ")}` };
-			if (output.missing) return { ok: false, error: "数据缺失（如实报告，不计为成功）" };
-			return { ok: true, output: output.summary };
+			try {
+				const mod = await import(pathToFileURL(entryPath).href) as { run?: (p: unknown) => { output?: { summary?: string }; verdict?: { ok?: boolean; reasons?: string[] } } };
+				if (typeof mod.run !== "function") return { ok: false, error: "入口缺少 run()" };
+				const r = mod.run(params);
+				return { ok: true, output: r.output ? { summary: r.output.summary } : undefined, verdict: r.verdict ? { ok: r.verdict.ok === true, reasons: r.verdict.reasons ?? [] } : undefined };
+			} catch (err) {
+				return { ok: false, error: err instanceof Error ? err.message : String(err) };
+			}
 		},
 	});
 	const improvementCoordinator = new ImprovementCoordinator({ db, store: improvementStore, versions: improvementVersions, control: improvementControl, enabled: () => config.all().rsi.enabled });
@@ -829,7 +838,16 @@ async function main(): Promise<void> {
 		reportService,
 		inboundDir,
 		ledger: deliveryLedger,
-		playbook: playbookService,
+		playbook: {
+			// RBAC rank is resolved HERE (main owns config), never inside the
+			// playbook module; empty senderId = unauthenticated → service refuses.
+			handleAcceptance: (rawArg: string, actor: { senderId?: string } | undefined, ctx: { conversationId: string; messageId?: string }) =>
+				playbookService.handleAcceptance(
+					rawArg,
+					{ senderId: actor?.senderId ?? "", rank: actor?.senderId ? ROLE_RANK[resolveRole(config, actor.senderId)] : -1 },
+					ctx,
+				),
+		},
 		// Credential egress gate (field 2026-10-20): only a 1:1 recipient who is an
 		// admin RIGHT NOW may receive credential-bearing text. Read live from
 		// config so a revoked admin stops being exempt on the next message.
@@ -1843,37 +1861,35 @@ ${tailForProgress(decision.text)}`;
 		// any model turn. Both gated on general.playbook.enabled (default off).
 		registerDelivery: (task, text, meta) => {
 			try {
-				if (config.all().general.playbook?.enabled !== true) return null;
-				if (!isPilotInstruction(task.instruction)) return null;
-				return playbookStore.register({
+				return playbookService.registerDelivery({
 					runId: task.id,
 					sourceConversation: task.source_conversation,
 					createdBy: task.created_by,
 					instruction: task.instruction,
 					result: text,
-					family: meta.family ?? null,
 					versionId: meta.versionId ?? null,
-					now: Date.now(),
-				}).id;
+				})?.id ?? null;
 			} catch (err) {
-				console.warn("[playbook] delivery registration failed (delivery unaffected):", err instanceof Error ? err.message : err);
+				console.warn("[playbook] delivery registration failed (delivery unaffected):", err instanceof Error ? err.message : String(err));
 				return null;
 			}
 		},
 		markDelivery: (deliveryId, ok) => {
 			try {
-				playbookStore.markDelivered(deliveryId, ok, Date.now());
+				playbookService.markDelivery(deliveryId, ok);
 			} catch (err) {
-				console.warn("[playbook] delivery mark failed:", err instanceof Error ? err.message : err);
+				console.warn("[playbook] delivery mark failed:", err instanceof Error ? err.message : String(err));
 			}
 		},
 		playbookRun: async (task) => {
-			if (config.all().general.playbook?.enabled !== true) return null;
-			const params = parsePilotRequest(task.instruction);
-			if (!params) return null;
-			const res = await playbookService.runPlaybook(params);
-			if (!res.ok || !res.output) return null;
-			return { text: `${res.output}\n（本次复用已验收的对账摘要流程，参数为本次请求值）`, family: PILOT_FAMILY, versionId: res.versionId ?? null };
+			if (!task.conversation_id) return null;
+			const res = await playbookService.runPlaybook({
+				conversationId: task.conversation_id,
+				instruction: task.instruction,
+				runId: task.id,
+			});
+			if (!res) return null;
+			return { text: `${res.text}\n（本次复用已验收的对账摘要流程，输入为本次任务的真实数据工件）`, family: res.family, versionId: res.versionId };
 		},
 		// Context-management P2: land each finished worker as a searchable
 		// knowledge entry (manual source → search_knowledge_base hit), so a

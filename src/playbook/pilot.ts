@@ -24,11 +24,6 @@ function countMatches(text: string, re: RegExp): number {
 	return (text.match(g) ?? []).length;
 }
 
-/** True when the text belongs to the pilot family (result-id minting gate). */
-export function isPilotInstruction(text: string): boolean {
-	return PILOT_KEYWORDS.every((k) => text.includes(k));
-}
-
 /** Parse THIS instruction's params; null = not a deterministic pilot request
  *  (ordinary path). Calendar-strict: 2026-02-30 never reaches a stable run. */
 export function parsePilotRequest(text: string): PilotParams | null {
@@ -51,4 +46,28 @@ export function parsePilotRequest(text: string): PilotParams | null {
 	const rm = REGION_RE.exec(text);
 	if (!rm) return null;
 	return { businessDate, regionCode: (rm[1] ?? rm[2]).toUpperCase() };
+}
+
+/** Structural limits shared with store/service guards (single source). */
+export const PILOT_MATCH_LIMITS = { text: 8000 } as const;
+
+/**
+ * Negative guards (design §4.2 排除场景, review hardening): the keywords can
+ * equally appear in NEGATED, PLANNING, EXTERNAL-WRITE or CROSS-SYSTEM wordings
+ * — reusing the stable flow for those would answer a question nobody asked (or
+ * do something unrequested). Any hit → ordinary path.
+ */
+const REJECT_MARKERS = [
+	// negation / meta-planning: 「不需要生成对账摘要」「计划以后…」「方案里…」
+	"不需要", "不用", "不要", "无需", "不必", "禁止", "别生成", "只是计划", "计划中", "方案", "待办", "备忘",
+	// external write verbs beyond a read-only summary (SKILL.md 排除场景)
+	"写入", "导出到", "发送到", "上传到", "提交到", "同步到", "推送到",
+	// cross-system ambiguity
+	"另一个系统", "其它系统", "其他系统", "别的系统", "跨系统",
+];
+
+/** True when the text belongs to the pilot family (result-id minting gate). */
+export function isPilotInstruction(text: string): boolean {
+	if (!PILOT_KEYWORDS.every((k) => text.includes(k))) return false;
+	return !REJECT_MARKERS.some((mk) => text.includes(mk));
 }
