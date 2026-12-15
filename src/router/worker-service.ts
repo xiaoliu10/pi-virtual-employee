@@ -80,6 +80,22 @@ export interface WorkerEngineDeps<Session> {
 	 * turn with the final outcome, so main.ts can land a searchable record
 	 * (search_knowledge_base second hop). Errors here must never break delivery. */
 	onSettled?: (task: { id: string; instruction: string; sourceConversation: string; createdBy: string }, outcome: string) => void;
+	/**
+	 * Confirmed-playbook delivery bookkeeping (design §4.1): called BEFORE the
+	 * push with the exact text about to be delivered; returns the short result
+	 * id to advertise (null ⇒ this delivery is not acceptance-eligible). The
+	 * hint line is appended by the caller-side registration so a registration
+	 * failure can never claim an id that does not exist.
+	 */
+	registerDelivery?: (task: WorkerTaskRow, text: string, meta: { family?: string | null; versionId?: string | null }) => string | null;
+	/** Marks the real push outcome on a registered delivery (ok:false / unknown
+	 *  keeps acceptance CLOSED — a failed push must never look deliverable). */
+	markDelivery?: (deliveryId: string, ok: boolean) => void;
+	/** Pilot reuse interception (design §4.3): for the enabled pilot family with a
+	 *  published stable version, runs the verified flow deterministically —
+	 *  no model turn, no tool budget. Returning null falls through to the
+	 *  ordinary worker path. */
+	playbookRun?: (task: WorkerTaskRow) => Promise<{ text: string; family: string; versionId: string | null } | null>;
 	/** Full task context for a re-run (field 2026-11-08): the interrupted row's
 	 * instruction is often just a title + 「继续」 — the substance lives in the
 	 * matching work item (goal/conditions/progress). Without this the respawned
@@ -708,6 +724,23 @@ export class WorkerService<Session> {
 	}
 
 	private async execute(task: WorkerTaskRow): Promise<void> {
+		// Deterministic reuse BEFORE any session/model work (design §4.3): the
+		// pilot family with a published version runs the verified flow directly.
+		// Any failure (no version, contract mismatch, script error) falls back
+		// to the ordinary path — a broken pilot must degrade, never deadlock.
+		if (this.opts.playbookRun) {
+			let pb: Awaited<ReturnType<NonNullable<WorkerEngineDeps<Session>['playbookRun']>>> = null;
+			try {
+				pb = await this.opts.playbookRun(task);
+			} catch (err) {
+				this.opts.onError?.(err);
+			}
+			if (pb) {
+				console.log(`[worker] playbook reuse: task=${task.id} version=${(pb.versionId ?? '').slice(0, 8)}`);
+				await this.deliver(task, pb.text, { record: true, pb: { family: pb.family, versionId: pb.versionId } });
+				return;
+			}
+		}
 		const session = await this.opts.open(task.conversation_id!);
 		this.sessions.set(task.id, session);
 		const notifier = this.opts.progress?.(
@@ -784,7 +817,10 @@ export class WorkerService<Session> {
 			// (e.g. a mid-run tool channel died) — appending keeps the failure
 			// signal; replacing (or dropping) it hides that the task is unfinished.
 			if (r.error && !r.deterministic) {
-				await this.deliver(task, `${text}\n\n⚠️ 执行未完成：${r.error}`, opts);
+				// `failed:true` keeps the merged text out of the success column AND out
+				// of acceptance registration (review P1-4): a run that recorded an
+				// error is not an accepted delivery however its text starts.
+				await this.deliver(task, `${text}\n\n⚠️ 执行未完成：${r.error}`, { ...opts, failed: true });
 				return;
 			}
 			// The reply is pushed VERBATIM. Work-item markers in it are inert —
@@ -806,7 +842,7 @@ export class WorkerService<Session> {
 	 * fail-open merged text starts with model speech, so prefix sniffing alone
 	 * recorded zero-action turns as successful results); `archive:false` skips
 	 * the knowledge-base outcome entry for turns that executed nothing. */
-	private async deliver(task: WorkerTaskRow, text: string, opts: { record: boolean; failed?: boolean; archive?: boolean }): Promise<void> {
+	private async deliver(task: WorkerTaskRow, text: string, opts: { record: boolean; failed?: boolean; archive?: boolean; pb?: { family: string; versionId: string | null } }): Promise<void> {
 		if (opts.record) {
 			const asError = opts.failed === true || text.startsWith("⚠️");
 			this.store.settle(task.id, asError ? { error: text } : { text }, this.clock.now());
@@ -818,10 +854,39 @@ export class WorkerService<Session> {
 				}
 			}
 		}
+		// Confirmed-playbook bookkeeping (design §4.1): mint the result id for
+		// the exact text BEFORE the push, advertise it, then settle the REAL
+		// push outcome. ⚠️/failed deliveries never open acceptance; an uncertain
+		// push (crashed mid-send) stays 待核对 rather than claiming delivery.
+		let deliveryId: string | null = null;
+		const deliverable = opts.failed !== true && !text.startsWith("\u26a0\ufe0f") && !text.includes("⚠️ 执行未完成") && opts.archive !== false;
+		if (deliverable && this.opts.registerDelivery) {
+			try {
+				deliveryId = this.opts.registerDelivery(task, text, { family: opts.pb?.family ?? null, versionId: opts.pb?.versionId ?? null });
+			} catch (err) {
+				this.opts.onError?.(err);
+			}
+			if (deliveryId) text += `\n\n\ud83d\udccc \u7ed3\u679c\u7f16\u53f7 ${deliveryId}\uff1a\u56de\u590d /\u9a8c\u6536 ${deliveryId} \u786e\u8ba4\u672c\u6b21\u4ea4\u4ed8\uff1b\u52a0\u300c\u56fa\u5316\u300d\uff08/\u9a8c\u6536 ${deliveryId} \u56fa\u5316\uff09\u53ef\u628a\u6d41\u7a0b\u767b\u8bb0\u4e3a\u53ef\u590d\u7528\u7248\u672c\u3002`;
+		}
+		let pushed: unknown;
+		let pushThrew = false;
 		try {
-			await this.opts.push(task.source_conversation, text);
+			pushed = await this.opts.push(task.source_conversation, text);
 		} catch (err) {
+			pushThrew = true;
 			this.opts.onError?.(err);
+		}
+		if (deliveryId && this.opts.markDelivery) {
+			const r = pushed as { ok?: boolean; skipped?: boolean; uncertain?: boolean } | undefined;
+			try {
+				if (!pushThrew && r && r.uncertain === true) {
+					/* 送达状态不明：保持 registered（验收不开放），交人工核对 */
+				} else {
+					this.opts.markDelivery(deliveryId, !pushThrew && (!r || r.ok === true || r.skipped === true));
+				}
+			} catch (err) {
+				this.opts.onError?.(err);
+			}
 		}
 	}
 }

@@ -37,7 +37,7 @@ import { ComputerService } from "../src/computer/computer-service.js";
 import { ScheduledTaskStore, type ScheduledTaskRow } from "../src/db/scheduled-task-store.js";
 import { WorkItemStore } from "../src/db/work-item-store.js";
 import { WorkService, buildWorkLearning } from "../src/scheduler/work-service.js";
-import { isAdmin, isDeclaredAdmin } from "../src/security/permissions.js";
+import { isAdmin, isDeclaredAdmin, resolveRole, ROLE_RANK } from "../src/security/permissions.js";
 import { SchedulerService, shouldPushScheduledResult, annotateLatePush } from "../src/scheduler/scheduler-service.js";
 import { normalizeProgressIntervalMin } from "../src/scheduler/progress-notify.js";
 import {
@@ -62,6 +62,11 @@ import { ImprovementStore } from "../src/db/improvement-store.js";
 import { ImprovementRuntime } from "../src/engine/improvement/runtime.js";
 import { ImprovementCoordinator } from "../src/engine/improvement/coordinator.js";
 import { VersionBundles } from "../src/engine/improvement/versions.js";
+import { PlaybookStore } from "../src/playbook/store.js";
+import { PlaybookService } from "../src/playbook/service.js";
+import { PILOT_FAMILY } from "../src/playbook/types.js";
+import { RECONCILE_TEMPLATE, runReconcile, verifyReconcileOutput } from "../src/playbook/reconcile-template.js";
+import { isPilotInstruction, parsePilotRequest } from "../src/playbook/pilot.js";
 import { createDirectoryImprovementHook } from "../src/engine/improvement/directory-adapter.js";
 import { createCatalogImprovementHook } from "../src/engine/improvement/catalog-adapter.js";
 import { createProcessObservationHook } from "../src/engine/improvement/process-observation-adapter.js";
@@ -495,6 +500,28 @@ async function main(): Promise<void> {
 	improvementRuns.subscribe(scriptParameterFiles);
 	const improvementStore = new ImprovementStore(db);
 	const improvementVersions = new VersionBundles({ db, rootDir: path.join(realpathSync(userData), "improvement-versions") });
+	// Confirmed-playbook pilot (docs/design/confirmed-playbook-reinforcement.md):
+	// acceptance audit + verified-flow reuse, on the SAME version ledger as RSI but
+	// its own family/scope. Phase 1 executes only the human-reviewed controlled
+	// template (contract-hash checked); model-generated scripts are out of scope.
+	const playbookStore = new PlaybookStore(db);
+	const playbookService = new PlaybookService({
+		store: playbookStore,
+		bundles: improvementVersions,
+		now: () => Date.now(),
+		roleRank: (senderId) => ROLE_RANK[resolveRole(config, senderId)],
+		isEnabled: () => { try { return config.all().general.playbook?.enabled === true; } catch { return false; } },
+		runCandidate: async ({ version, params }) => {
+			if (version.contractHash !== RECONCILE_TEMPLATE.contractHash) {
+				return { ok: false, error: "候选契约与已审模板不一致，拒绝执行" };
+			}
+			const output = runReconcile(params);
+			const verdict = verifyReconcileOutput(params, output);
+			if (!verdict.ok) return { ok: false, error: `验收不符: ${verdict.reasons.join("; ")}` };
+			if (output.missing) return { ok: false, error: "数据缺失（如实报告，不计为成功）" };
+			return { ok: true, output: output.summary };
+		},
+	});
 	const improvementCoordinator = new ImprovementCoordinator({ db, store: improvementStore, versions: improvementVersions, control: improvementControl, enabled: () => config.all().rsi.enabled });
 	const catalogPresentation = createCatalogImprovementHook({ coordinator: improvementCoordinator, enabled: () => config.all().rsi.enabled });
 	const processObservation = createProcessObservationHook({ coordinator: improvementCoordinator, enabled: () => config.all().rsi.enabled });
@@ -802,6 +829,7 @@ async function main(): Promise<void> {
 		reportService,
 		inboundDir,
 		ledger: deliveryLedger,
+		playbook: playbookService,
 		// Credential egress gate (field 2026-10-20): only a 1:1 recipient who is an
 		// admin RIGHT NOW may receive credential-bearing text. Read live from
 		// config so a revoked admin stops being exempt on the next message.
@@ -1809,6 +1837,43 @@ ${tailForProgress(decision.text)}`;
 		// (config-file/API — no settings-UI control for this flag yet).
 		keepAliveMinutes: () => {
 			try { return config.all().general.workerKeepAliveMin; } catch { return undefined; }
+		},
+		// Confirmed-playbook pilot (design §4.1/§4.3): result ids ride the REAL
+		// delivery, and the verified stable flow runs deterministically before
+		// any model turn. Both gated on general.playbook.enabled (default off).
+		registerDelivery: (task, text, meta) => {
+			try {
+				if (config.all().general.playbook?.enabled !== true) return null;
+				if (!isPilotInstruction(task.instruction)) return null;
+				return playbookStore.register({
+					runId: task.id,
+					sourceConversation: task.source_conversation,
+					createdBy: task.created_by,
+					instruction: task.instruction,
+					result: text,
+					family: meta.family ?? null,
+					versionId: meta.versionId ?? null,
+					now: Date.now(),
+				}).id;
+			} catch (err) {
+				console.warn("[playbook] delivery registration failed (delivery unaffected):", err instanceof Error ? err.message : err);
+				return null;
+			}
+		},
+		markDelivery: (deliveryId, ok) => {
+			try {
+				playbookStore.markDelivered(deliveryId, ok, Date.now());
+			} catch (err) {
+				console.warn("[playbook] delivery mark failed:", err instanceof Error ? err.message : err);
+			}
+		},
+		playbookRun: async (task) => {
+			if (config.all().general.playbook?.enabled !== true) return null;
+			const params = parsePilotRequest(task.instruction);
+			if (!params) return null;
+			const res = await playbookService.runPlaybook(params);
+			if (!res.ok || !res.output) return null;
+			return { text: `${res.output}\n（本次复用已验收的对账摘要流程，参数为本次请求值）`, family: PILOT_FAMILY, versionId: res.versionId ?? null };
 		},
 		// Context-management P2: land each finished worker as a searchable
 		// knowledge entry (manual source → search_knowledge_base hit), so a

@@ -28,9 +28,12 @@
 /** Commands that must bypass the per-conversation queue (see IM manager).
  * `steer` joins them: a steer has to reach a LIVE turn, and the queue is
  * exactly what a long-running task blocks (field 2026-10-10). */
-export const QUEUE_BYPASS_COMMANDS = ["new", "stop", "steer"] as const;
+// `accept` joins them: a long in-flight worker turn must not wedge the
+// queue so the user can never confirm the result that already arrived
+// (docs/design/confirmed-playbook-reinforcement.md §4.1, deterministic).
+export const QUEUE_BYPASS_COMMANDS = ["new", "stop", "steer", "accept"] as const;
 
-export type CommandName = "new" | "stop" | "steer" | "version" | "models" | "model" | "compact" | "help" | "perm" | "restart" | "reload";
+export type CommandName = "new" | "stop" | "steer" | "version" | "models" | "model" | "compact" | "help" | "perm" | "restart" | "reload" | "accept";
 
 export interface ParsedCommand {
 	name: CommandName;
@@ -106,8 +109,26 @@ export function parseCommand(raw: string): ParsedCommand | null {
 		case "help":
 		case "?":
 			return { name: "help" };
-		default:
+		case "验收":
+		case "accept":
+			// Confirmed-playbook acceptance (docs/design/confirmed-playbook-reinforcement.md
+			// §4.1): `/验收 <结果编号> [固化|撤回]`. The payload stays intact — the
+			// service decides usage errors, not the parser.
+			return { name: "accept", arg: arg || undefined };
+		default: {
+			// Glued-mention tolerance (IM 命令容错解析纪律): "@机器人／验收R7K2"
+			// serializes the result id INTO the command word. Only the Chinese
+			// prefix glues, and only an ASCII alphanumeric continuation counts —
+			// "验收台" (a word that merely starts with the command) stays ordinary
+			// text, and English words like "acceptance" are never hijacked.
+			const glued = /^验收([A-Za-z0-9].*)$/.exec(word);
+			if (glued) {
+				// glued[1] is the id-or-payload that was glued to the command word.
+				const payload = [glued[1], arg].filter(Boolean).join(" ").trim();
+				return { name: "accept", arg: payload || undefined };
+			}
 			return null;
+		}
 	}
 }
 

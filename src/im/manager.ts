@@ -46,6 +46,12 @@ export interface AdapterDeps {
 	 * pushes behave exactly as before (no identity, no bookkeeping).
 	 */
 	ledger?: DeliveryLedger;
+	/**
+	 * Confirmed-playbook acceptance service (docs/design/confirmed-playbook-reinforcement.md).
+	 * Absent ⇒ /验收 answers with a not-enabled notice (the command never reaches
+	 * the model, so a disabled pilot cannot be talked into semi-acceptance).
+	 */
+	playbook?: { handleAcceptance(input: { rawArg: string; actor: InboundActor | undefined; conversationId: string }): Promise<string> };
 }
 
 /**
@@ -688,6 +694,18 @@ export class IMAdapterManager {
 				// outside the queue, same reason as /new (a wedged turn must not
 				// block its own escape hatch).
 				const inbound = parseCommand(msg.text);
+				// /验收 — deterministic acceptance command, handled OUTSIDE the
+				// per-conversation queue and before any worker-followup routing:
+				// the user is confirming a delivery that already landed, and a
+				// long in-flight turn must not swallow or delay it.
+				if (inbound?.name === "accept") {
+					if (!this.deps?.playbook) return "验收功能未启用（管理员可在设置中开启流程试点）。";
+					return this.deps.playbook.handleAcceptance({
+						rawArg: inbound.arg ?? "",
+						actor: msg.actor,
+						conversationId: msg.conversationId,
+					});
+				}
 				if (inbound?.name === "stop") {
 					const aborted = this.engine.abortSession(msg.conversationId);
 					return Promise.resolve(
@@ -998,6 +1016,7 @@ export class IMAdapterManager {
 				"/steer <内容> — 在当前步骤边界把话交给正在执行的任务，让它据此收尾/调整（不保证立即停下），例如 /steer 先保存结果收尾",
 				"/perm — 查看我在当前会话的权限（角色 + 各项能力是否放行）",
 				"/reload — 重新从磁盘加载技能列表（技能导入/修改后立即生效，不打断进行中的任务）",
+				"/验收 <结果编号> [固化|撤回] — 确认某次任务交付符合预期；加「固化」把该流程登记为可复用版本（结果编号随任务结果发送）",
 				"/restart — 重启应用（仅管理员，单聊）",
 				"/version — 查看应用版本",
 				"/models — 列出可用模型",
