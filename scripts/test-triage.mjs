@@ -728,3 +728,45 @@ test("looksLikeInputRequest: v8 — no topic-keyword whitelist; 你也 is not an
 	// 你也 must not be an unconditional aside: it is a legal conditional here.
 	assert.equal(looksLikeInputRequest("我这边卡住了，你也方便的话，把验证码发到群里"), true, "你也方便的话");
 });
+
+test("looksLikeInputRequest: v9 — 把-object is the worker's own output → no subject switch (review 247d3f13 variant C)", () => {
+	// v8 dropped the topic whitelist, so the aside list alone gated the switch and
+	// these self-commitments became asks (e2e: bare token routed into a worker
+	// that never asked). All six have 结果 as the 把-object.
+	for (const report of [
+		"我先把数据拉下来，你不用管，把结果发到群里",
+		"我先把数据拉下来，你别管，把结果发到群里",
+		"我先把数据拉下来，你不用急，把结果发到群里",
+		"我按你说的做完了，你也确认过了，把结果发到群里",
+		"我先把数据拉下来，你也确认下，再把结果发到群里",
+		"我按你说的做完了，你处理完了，把结果发到群里。",
+	]) {
+		assert.equal(looksLikeInputRequest(report), false, report);
+	}
+	// Variant C is scoped to the topic-comment switch ONLY: a direct-window
+	// switch with the same object is still a genuine ask (A/B would kill these).
+	assert.equal(looksLikeInputRequest("我先跑完对账然后你那边把结果发到群里"), true, "direct-window switch keeps the ask");
+	assert.equal(looksLikeInputRequest("登录成功了，把结果发到群里。"), true, "no subject switch at all");
+	// Input objects are unaffected by the output veto.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你发一份就行，把验证码发到群里"), true);
+	assert.equal(looksLikeInputRequest("我这边还在等，你那边有消息了，把新码发到群里"), true);
+	assert.equal(looksLikeInputRequest("我这边卡住了，你也方便的话，把验证码发到群里"), true);
+});
+
+test("looksLikeInputRequest: v9 — every aside-list entry is pinned (review 247d3f13 B2)", () => {
+	// Seven of the nine aside entries had no killing test.
+	// 这里只钉插入语表覆盖的形状（「你处理完了」+ 输入宾语属三代同款既存
+	// 假阳性，按评审建议单列后续，不在本轮钉死）。
+	for (const aside of ["你看一下", "你看下", "你看看", "你放心", "你别急", "你稍等", "你稍候", "你那边也确认过了", "你说的对", "你说的没错", "你说了算"]) {
+		assert.equal(looksLikeInputRequest(`我先把数据拉下来，${aside}，把验证码发到群里`), false, aside);
+	}
+	// Bare 你说 is NOT an aside: as a topic it still switches the subject.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你说的那种方式，把验证码发到群里"), true, "你说 as a topic");
+});
+
+test("looksLikeInputRequest: v9 — self-actor checks stay load-bearing for INPUT objects (review 247d3f13 V4/V5)", () => {
+	// With an input object the output veto does not apply, so selfInside/selfAfter
+	// are the only guards keeping these self-commitments from being read as asks.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你方便的话，我再把验证码发到群里"), false, "我 after the topic sub-clause");
+	assert.equal(looksLikeInputRequest("我这边卡住了，你看到后我核对一下，把验证码发到群里"), false, "我 inside the topic sub-clause");
+});

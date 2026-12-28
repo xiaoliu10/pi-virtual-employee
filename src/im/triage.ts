@@ -246,9 +246,12 @@ const GROUP_ASK_NEGATION_RE = /(?:不用|不要|无需|不必|不需要|别|甭)
  *  authorises the clause (「不用发到群里，私聊即可」). */
 const GROUP_ASK_NEGATION_TAIL_RE = /(?:不用|不要|无需|不必|不需要|别|甭)$/;
 const GROUP_ASK_SELF_ACTOR_RE = /(我|我们|本人|这边)/g;
+/** The worker's own deliverables. When a 把-object is one of these, the clause
+ *  reports the worker's own output rather than asking the user for input. */
+const GROUP_WORKER_OUTPUT_RE = /(结果|报表|报告|数据|日报|周报|对账单|清单|分析|总结|明细|汇总|文档|通知|结论|成果|产出)/;
 /** Asides that look like a topic but are independent comments about something
  *  else — they never switch the subject of the 把 clause. */
-const GROUP_ASIDE_RE = /(看一下|看下|看看|放心|别急|稍等|稍候|你那边也|你放心)/;
+const GROUP_ASIDE_RE = /(看一下|看下|看看|放心|别急|稍等|稍候|你那边也|你放心|说的对|说的没错|说了算)/;
 const GROUP_ASK_RELAY_RE = /转$/;
 /** Completion words that make the sub-clause a REPORT when they precede the
  *  destination with no live request marker after them. */
@@ -295,6 +298,14 @@ function looksLikeGroupAsk(tail: string): boolean {
 		// (7) 把/将 clause: the worker itself must not be the subject.
 		if (markerKind === "ba") {
 			const head = clauseBefore.slice(0, markerIndex);
+			// (review 247d3f13, variant C) the 把-object between 把/将 and the
+			// destination tells report from ask: when it is the worker's OWN output
+			// (结果/报表/报告/数据/对账单/明细/汇总/结论…), a 你-initial sub-clause is
+			// a comment, not the subject — self-commitments must never route a bare
+			// token. Scoped to the topic-comment switch ONLY: a direct-window switch
+			// (「我先跑完对账然后你那边把结果发到群里」) is a genuine ask and stays.
+			const objectText = clauseBefore.slice(markerIndex + 1);
+			const objectIsWorkerOutput = GROUP_WORKER_OUTPUT_RE.test(objectText);
 			if (!GROUP_ASK_EXPLICIT_RE.test(head)) {
 				// Never .test() a /g module regex (lastIndex leaks across calls):
 				// derive the last self reference from matchAll instead.
@@ -334,7 +345,7 @@ function looksLikeGroupAsk(tail: string): boolean {
 						for (const _ of part.matchAll(GROUP_ASK_SELF_ACTOR_RE)) { selfInside = true; break; }
 						let selfAfter = false;
 						for (const _ of parts.slice(i + 1).join("，").matchAll(GROUP_ASK_SELF_ACTOR_RE)) { selfAfter = true; break; }
-						if (!selfInside && !selfAfter) { switchToUser = true; break; }
+						if (!selfInside && !selfAfter && !objectIsWorkerOutput) { switchToUser = true; break; }
 					}
 				}
 				if (lastSelf >= 0 && !switchToUser) continue;
