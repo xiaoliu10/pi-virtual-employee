@@ -191,47 +191,55 @@ export function isBareContextToken(text: string): boolean {
 const INPUT_REQUEST_RE = /(发给我|发我一下|(?<!提示|要求|让)请输入|请填写|请提供|需要你(提供|回复|发送|发我|确认|补充|上传)|回复我|回我一下|把.{0,24}发给我|收到.{0,12}(后|再)(我)?(立刻|马上|就|再)?(继续|执行|完成|用它))/;
 
 /**
- * GROUP-chat asks (field 2026-12-28, Nova group) — v2 after review 25432f8a.
- * The SAME interactive pause worded for a group — 「把验证码回复到群里，我立即
- * 完成登录」「验证码请发到群里」「在群里回复验证码即可」. Every branch of
- * INPUT_REQUEST_RE above is single-chat shaped (发给我/请提供/需要你…), so a group
- * ask missed the ask-then-settled handoff entirely and the user's bare code fell
- * to the foreground, which holds none of the worker's execution context (worker
- * deliveries are push-only since 0.2.208): 「上下文里没有正在等待输入的任务」.
+ * GROUP-chat asks (field 2026-12-28, Nova group) — v3 after reviews 25432f8a /
+ * 563c2b2c. The SAME interactive pause worded for a group — 「把验证码回复到
+ * 群里，我立即完成登录」「验证码请发到群里」「在群里回复验证码即可」. Every
+ * branch of INPUT_REQUEST_RE above is single-chat shaped (发给我/请提供/
+ * 需要你…), so a group ask missed the ask-then-settled handoff entirely and the
+ * user's bare code fell to the foreground, which holds none of the worker's
+ * execution context (worker deliveries are push-only since 0.2.208):
+ * 「上下文里没有正在等待输入的任务」.
  *
- * v1 (first-match + 8-char veto + whole-tail signal) was net-negative: it
- * matched completion reports (「我把结果发到群里了，请查收。」) and therefore
- * routed bare tokens into workers that never asked — the 2026-11-08/11-10
- * incident class — while still missing 「report to the group, THEN ask」.
- * v2 fixes all six review requirements:
+ * Discipline: a MISSED ask fails open toward the foreground (pre-fix
+ * behaviour), but a FALSE POSITIVE routes a bare token into a worker that never
+ * asked — the 2026-11-08/11-10 incident class. So every ask must survive ALL of:
  *
- * 1. EVERY destination match is examined (matchAll), never only the first: a
- *    vetoed report no longer hides a later genuine ask.
- * 2. The destination must be the GROUP ITSELF — 群 must be followed by
- *    里/内/中 or a non-word boundary, so 群文件/群公告/群待办/群直播/群友/群主
- *    (real DingTalk/WeCom destinations) never match.
- * 3. Completion wording AFTER the destination vetoes it (发到群里了 / 请查收 /
- *    已完成), and relay wording before it (转发到群里).
- * 4. Vetoes are adjacency-based and multi-char: 已 only vetoes when it sits
- *    immediately before the destination verb (「报告已发到群里」), so
- *    「验证码已发，请回复到群里」 stays an ask.
- * 5. Request markers are read from the ask CLAUSE (sentence-local), not the
- *    whole tail; a bare mention of the group without a marker is not an ask.
- * 6. A 把/将 clause whose subject is the worker itself (「我马上把结果发到群里」)
- *    is a self-commitment, not a request — unless an explicit 请/麻烦/需要你
- *    precedes it (「我请你把验证码发到群里」).
- * Uncertain shapes still fail open toward the foreground (pre-fix behaviour).
+ *  1. EVERY destination match is examined (matchAll); a vetoed report never
+ *     hides a later genuine ask (review ①).
+ *  2. The destination is the GROUP ITSELF — 群 must be followed by 里/内/中 or
+ *     a non-word boundary, so 群文件/群公告/群待办/群直播/群友/群主 never match (②).
+ *  3. Completion wording AFTER the destination vetoes it (了/请查收/已完成/
+ *     已发送/已同步/已发), and relay wording right before it (转发到群里) (③).
+ *  4. Completion wording in the SAME CLAUSE before the destination vetoes it
+ *     unless an explicit request marker (请/麻烦/劳驾/烦请/需要你/务必/记得)
+ *     follows that completion word: 「已把结果发到群里」「刚才把结果发到群里」
+ *     are reports, 「已同步，请把验证码发到群里」「验证码已发，请回复到群里」
+ *     are asks (④, review P0-1 of 563c2b2c — v2's 3-char window missed the
+ *     把-object sitting between 已 and the verb).
+ *  5. A request marker must exist in the ask CLAUSE (sentence-local), before
+ *     the destination or right after it (即可/就行/吧/一下/就可) (⑤).
+ *  6. Negation vetoes BOTH authorisation paths: 不用/别/不要 immediately before
+ *     the marker (不用把/别把) or immediately before the destination verb when
+ *     only an after-marker authorises (「不用发到群里，私聊即可」) (review P0-2).
+ *  7. A 把/将 clause whose subject is the worker itself is a self-commitment,
+ *     not a request (「我先把数据拉下来，再把结果发到群里」), unless an explicit
+ *     request marker precedes the 把 (「我请你把验证码发到群里」) (⑥).
  */
 const GROUP_DEST_ASK_RE = /(?:发|回复|贴|粘)(?:到|在|进)?\s*(?:本|我们|这个|该|咱|QQ)?\s*群(?:里|内|中|(?![\u4e00-\u9fa5A-Za-z0-9]))|群(?:里|内|中)(?:回复|发|贴|粘|回)/g;
 /** Request markers; the LAST one in the clause decides the shape. */
 const GROUP_ASK_MARKER_RE = /(请|麻烦|劳驾|烦请|需要你|务必|记得|把|将)/g;
 const GROUP_ASK_EXPLICIT_RE = /(请|麻烦|劳驾|烦请|需要你|务必|记得)/;
 const GROUP_ASK_AFTER_RE = /(即可|就行|吧|一下|就可)/;
-/** Negation must sit immediately before the marker (「别急，请把…」 is an ask). */
+/** Negation immediately before a request marker (「别急，请把…」 is an ask). */
 const GROUP_ASK_NEGATION_RE = /(?:不用|不要|无需|不必|不需要|别|甭)(?:把|将|请|麻烦|需要你|务必|记得)/;
+/** Negation immediately before the destination when only an after-marker
+ *  authorises the clause (「不用发到群里，私聊即可」). */
+const GROUP_ASK_NEGATION_TAIL_RE = /(?:不用|不要|无需|不必|不需要|别|甭)$/;
 const GROUP_ASK_SELF_ACTOR_RE = /(我|我们|本人|这边)/;
 const GROUP_ASK_RELAY_RE = /转$/;
-const GROUP_ASK_DONE_BEFORE_RE = /(?:已经|已完成|已发|已同步|已发送|已发出|已贴|已回复|已)$/;
+/** Completion words that make the clause a REPORT when they precede the
+ *  destination with no explicit request marker after them. */
+const GROUP_ASK_DONE_MARK_RE = /(已经|已|刚才|之前|成功)/g;
 const GROUP_ASK_DONE_AFTER_RE = /(?:请查收|已查收|已完成|已发送|已发出|已同步|已发)/;
 const GROUP_SENTENCE_BREAK_RE = /[。！？!?\n；;]/;
 
@@ -239,8 +247,8 @@ function looksLikeGroupAsk(tail: string): boolean {
 	for (const m of tail.matchAll(GROUP_DEST_ASK_RE)) {
 		const start = m.index ?? 0;
 		const end = start + m[0].length;
-		// Sentence-local windows: a report in an earlier sentence must not veto
-		// (or authorize) the ask in the last one.
+		// Sentence-local windows: wording in an earlier sentence neither vetoes
+		// nor authorises the ask in the last one.
 		const beforeRaw = tail.slice(Math.max(0, start - 24), start);
 		// The after-window stops at the NEXT destination: completion wording that
 		// belongs to a later clause (「…发到群里，日报已发到群里」) says nothing
@@ -255,14 +263,9 @@ function looksLikeGroupAsk(tail: string): boolean {
 		const clauseBefore = beforeRaw.slice(cut);
 		const afterBreak = afterRaw.search(GROUP_SENTENCE_BREAK_RE);
 		const clauseAfter = afterBreak >= 0 ? afterRaw.slice(0, afterBreak) : afterRaw;
-		// (3)+(4) adjacency vetoes around the destination itself.
-		const pre3 = tail.slice(Math.max(0, start - 3), start);
-		// Relay wording sits immediately before the destination verb (转发到群里):
-		// a 3-char window cannot hold 转发 when the verb itself is the 发 of 转发,
-		// so the relay guard reads the single preceding char.
+		// (3) adjacency vetoes around the destination itself.
 		const pre1 = tail.slice(Math.max(0, start - 1), start);
 		if (GROUP_ASK_RELAY_RE.test(pre1)) continue;
-		if (GROUP_ASK_DONE_BEFORE_RE.test(pre3)) continue;
 		if (/^了/.test(afterRaw) || GROUP_ASK_DONE_AFTER_RE.test(clauseAfter)) continue;
 		// (5) a request marker must exist in the ask clause (before or after).
 		let markerKind: "explicit" | "ba" | null = null;
@@ -273,15 +276,19 @@ function looksLikeGroupAsk(tail: string): boolean {
 		}
 		const afterAsk = GROUP_ASK_AFTER_RE.test(clauseAfter);
 		if (!markerKind && !afterAsk) continue;
-		if (markerKind) {
-			if (GROUP_ASK_NEGATION_RE.test(clauseBefore)) continue;
-			// (6) 把/将 clause: the worker itself must not be the actor.
-			if (markerKind === "ba") {
-				const explicitBefore = GROUP_ASK_EXPLICIT_RE.test(clauseBefore.slice(0, markerIndex));
-				const pre = clauseBefore.slice(Math.max(0, markerIndex - 6), markerIndex);
-				if (!explicitBefore && GROUP_ASK_SELF_ACTOR_RE.test(pre)) continue;
-			}
+		// (6) negation vetoes BOTH authorisation paths.
+		if (GROUP_ASK_NEGATION_RE.test(clauseBefore)) continue;
+		if (!markerKind && GROUP_ASK_NEGATION_TAIL_RE.test(clauseBefore)) continue;
+		// (7) 把/将 clause: the worker itself must not be the subject.
+		if (markerKind === "ba") {
+			const explicitBefore = GROUP_ASK_EXPLICIT_RE.test(clauseBefore.slice(0, markerIndex));
+			if (!explicitBefore && GROUP_ASK_SELF_ACTOR_RE.test(clauseBefore.slice(0, markerIndex))) continue;
 		}
+		// (4) completion word before the destination = report, unless an
+		// explicit request marker follows it in the same clause.
+		let lastDone = -1;
+		for (const d of clauseBefore.matchAll(GROUP_ASK_DONE_MARK_RE)) lastDone = d.index ?? -1;
+		if (lastDone >= 0 && !GROUP_ASK_EXPLICIT_RE.test(clauseBefore.slice(lastDone))) continue;
 		return true;
 	}
 	return false;

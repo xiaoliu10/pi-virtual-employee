@@ -487,3 +487,77 @@ test("looksLikeInputRequest: EVERY group destination is examined (review P1-1 re
 	// …but a report whose ONLY group mention is completed stays false.
 	assert.equal(looksLikeInputRequest("日报已发到群里，周报已发到群里。"), false);
 });
+
+test("looksLikeInputRequest: v3 — 把-phrase completion reports are reports (review 563c2b2c P0-1)", () => {
+	// v2 read the completion veto from a 3-char window before the destination
+	// verb; the 把-object sits between 已 and the verb, so these leaked as asks
+	// and a bare token was routed into a worker that never asked.
+	for (const report of [
+		"已把结果发到群里",
+		"已经把对账结果发到群里",
+		"刚才把结果发到群里",
+		"之前把结果发到群里",
+		"已成功把结果发到群里",
+		"已把验证码发到群里",
+		"已✅把结果发到群里",            // emoji inside the phrase must not shield 已
+		"报告已🔒🔒🔒🔒发到群里，请查收。", // now vetoed by 已 itself, not only by 请查收
+	]) {
+		assert.equal(looksLikeInputRequest(report), false, report);
+	}
+	// …while an explicit request AFTER the completion word keeps the ask alive.
+	assert.equal(looksLikeInputRequest("已同步，请把验证码发到群里"), true, "已 then 请");
+	assert.equal(looksLikeInputRequest("你已收到短信，请把验证码发到群里"), true);
+	assert.equal(looksLikeInputRequest("点击成功，请把验证码回复到群里"), true, "成功 then 请");
+	assert.equal(looksLikeInputRequest("之前说的那个码，请发到群里"), true);
+});
+
+test("looksLikeInputRequest: v3 — negation vetoes the after-marker path too (review 563c2b2c P0-2)", () => {
+	// v2 only ran the negation veto when a before-marker existed; a clause
+	// authorised by 即可/就行 alone slipped through — the worker explicitly told
+	// the user NOT to use the group, and a bare token was still routed to it.
+	for (const negated of [
+		"不用发到群里，私聊即可",
+		"别发到群里，私聊就行",
+		"不要发到群里，私发即可",
+		"不用发到群里，直接发我即可",
+		"甭发到群里，直接给我即可",
+	]) {
+		assert.equal(looksLikeInputRequest(negated), false, negated);
+	}
+	// Plain after-marker asks stay asks.
+	assert.equal(looksLikeInputRequest("验证码发群里就行"), true);
+	assert.equal(looksLikeInputRequest("在群里回复验证码吧"), true, "吧 marker");
+	assert.equal(looksLikeInputRequest("在群里回复验证码就可"), true, "就可 marker");
+});
+
+test("looksLikeInputRequest: v3 — self-commitment is caught anywhere before 把 (review 563c2b2c P1-1)", () => {
+	// v2 looked for 我 only within 6 chars of 把; a longer preamble leaked.
+	for (const self of [
+		"我先把东西整理一下然后把结果发到群里。",
+		"我先跑完对账然后把结果发到群里。",
+		"我先把数据拉下来，再把结果发到群里。",
+	]) {
+		assert.equal(looksLikeInputRequest(self), false, self);
+	}
+	// Explicit request marker before 把 overrides the self-actor veto.
+	assert.equal(looksLikeInputRequest("我请你把验证码发到群里"), true);
+	assert.equal(looksLikeInputRequest("我这边的对账已完成，请把验证码发到群里"), true);
+	// Other markers / verbs are pinned too (review P2 untested branches).
+	assert.equal(looksLikeInputRequest("请将验证码发到群里"), true, "将 as the ba marker");
+	assert.equal(looksLikeInputRequest("劳驾在群里发一下验证码"), true, "劳驾");
+	assert.equal(looksLikeInputRequest("务必在群里回复验证码"), true, "务必");
+	assert.equal(looksLikeInputRequest("记得在群里回复验证码"), true, "记得");
+});
+
+test("looksLikeInputRequest: v3 — signal is CLAUSE-local (review 563c2b2c P1-2)", () => {
+	// A marker in an earlier sentence must not authorise a destination that has
+	// none of its own (pins the clause-cut logic).
+	assert.equal(looksLikeInputRequest("请你帮我看看这个报表。报表发到群里。"), false, "earlier-sentence 请");
+	assert.equal(looksLikeInputRequest("在群里回复验证码。这样就行。"), false, "就行 lands in the NEXT sentence");
+	assert.equal(looksLikeInputRequest("在群里回复验证码；这样即可"), false, "； is a sentence break (accepted miss, documented)");
+	// …and the same markers inside ONE clause do authorise.
+	assert.equal(looksLikeInputRequest("请你把报表发到群里。"), true);
+	assert.equal(looksLikeInputRequest("在群里回复验证码就行。"), true);
+	assert.equal(looksLikeInputRequest("报表发到群里，已同步。"), false, "已同步 after the destination");
+	assert.equal(looksLikeInputRequest("报表发到群里，已查收。"), false, "已查收 after the destination");
+});
