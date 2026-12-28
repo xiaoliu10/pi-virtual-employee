@@ -227,7 +227,10 @@ const INPUT_REQUEST_RE = /(发给我|发我一下|(?<!提示|要求|让)请输�
  *     not a request (「我先把数据拉下来，再把结果发到群里」) — unless an explicit
  *     request marker precedes the 把 (「我请你把验证码发到群里」) or the subject
  *     has switched to the user before the 把 (「我这边卡在验证码了，你把验证码
- *     发到群里」) (review c8e93ddf P1-A).
+ *     发到群里」) (review c8e93ddf P1-A). The switch must be a REAL one: 你/您
+ *     after both the last self reference and the last comma in the clause, and
+ *     not possessive (「我先把你的那份数据拉下来，再把结果发到群里」 stays a
+ *     self-commitment — review 1a5a3b7b P1).
  */
 const GROUP_DEST_ASK_RE = /(?:发|回复|贴|粘)(?:到|在|进)?\s*(?:本|我们|这个|该|咱|QQ)?\s*群(?:里|内|中|(?![\u4e00-\u9fa5A-Za-z0-9]))|群(?:里|内|中)(?:回复|发|贴|粘|回)/g;
 /** Request markers; the LAST one in the clause decides the shape. */
@@ -246,7 +249,7 @@ const GROUP_ASK_SELF_ACTOR_RE = /(我|我们|本人|这边)/g;
 const GROUP_ASK_RELAY_RE = /转$/;
 /** Completion words that make the sub-clause a REPORT when they precede the
  *  destination with no live request marker after them. */
-const GROUP_ASK_DONE_MARK_RE = /(已经|已(?!知)|刚(?!才)|刚才|之前)/g;
+const GROUP_ASK_DONE_MARK_RE = /(已经|已(?!知)|刚(?!才|好)|刚才|之前)/g;
 const GROUP_ASK_DONE_AFTER_RE = /(?:请查收|已查收|已完成|已发送|已发出|已同步|已发)/;
 const GROUP_SENTENCE_BREAK_RE = /[。！？!?\n；;]/;
 
@@ -298,8 +301,13 @@ function looksLikeGroupAsk(tail: string): boolean {
 					lastSelf = sm.index ?? -1;
 					selfLen = sm[0].length;
 				}
-				// Subject switched to the user after the last self reference.
-				if (lastSelf >= 0 && !/[你您]/.test(head.slice(lastSelf + selfLen))) continue;
+				// Subject switched to the user after the last self reference — but only
+				// a real subject switch counts: 你的/您的 is a possessive inside the
+				// worker's own clause (「我先把你的那份数据拉下来，再把结果发到群里」),
+				// and a 你 before the last comma belongs to the previous sub-clause.
+				const headComma = Math.max(head.lastIndexOf("，"), head.lastIndexOf(","));
+				const afterSelf = head.slice(Math.max(lastSelf + selfLen, headComma + 1));
+				if (lastSelf >= 0 && !/[你您](?!的)/.test(afterSelf)) continue;
 			}
 		}
 		// (4) completion word in the same sub-clause before the destination.

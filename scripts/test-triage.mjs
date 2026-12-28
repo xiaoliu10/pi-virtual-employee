@@ -620,3 +620,39 @@ test("looksLikeInputRequest: v4 — negation-tail variants pinned (surviving mut
 		assert.equal(looksLikeInputRequest(negated), false, negated);
 	}
 });
+
+test("looksLikeInputRequest: v5 — 你的/您的 possessive is not a subject switch (review 1a5a3b7b P1)", () => {
+	// v4 let ANY 你/您 after the last self word through, so a possessive inside
+	// the worker's own clause turned a self-commitment into an ask — e2e proved a
+	// bare token was then routed into a worker that never asked.
+	assert.equal(looksLikeInputRequest("我先把你的那份数据拉下来，再把结果发到群里。"), false, "你的 as a possessive");
+	assert.equal(looksLikeInputRequest("我按你的要求跑完了，然后把结果发到群里。"), false, "你的 before the last comma");
+	// …while a genuine subject switch (also with 您, and after the last comma) stays an ask.
+	assert.equal(looksLikeInputRequest("我这边卡在验证码了，你把验证码发到群里"), true);
+	assert.equal(looksLikeInputRequest("我这边卡在验证码了，您把验证码发到群里"), true, "您 is supported");
+	assert.equal(looksLikeInputRequest("我先跑完对账然后你那边把结果发到群里"), true);
+	// A possessive AFTER the last comma is still the worker's own clause.
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，然后把你的那份结果发到群里。"), false, "你的 after the last comma");
+	// A bare 你 BEFORE the last comma belongs to the previous sub-clause.
+	assert.equal(looksLikeInputRequest("我先看你发的截图，然后把结果发到群里。"), false, "你 before the last comma");
+	// Possessive INSIDE the window (after the last comma, before the last 把).
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，按你的要求把结果发到群里。"), false, "你的 inside the switch window");
+	// Two commas: a bare 你 between them belongs to an earlier sub-clause.
+	assert.equal(looksLikeInputRequest("我按你说的做完了，然后你那边也确认了，最后把结果发到群里。"), false, "你 between commas");
+	// 你 before the last comma / 你 as the subject of the worker's own action stays a report.
+	assert.equal(looksLikeInputRequest("你先别急，我把结果发到群里。"), false);
+	assert.equal(looksLikeInputRequest("我把结果发到群里，你看一下"), false);
+	assert.equal(looksLikeInputRequest("我把结果发到群里，你看下吧"), false);
+});
+
+test("looksLikeInputRequest: v5 — completed explicit markers and comma selection pinned (surviving mutants)", () => {
+	// (?<!已经) branch: 已经请/已经麻烦 are reports, not live requests.
+	assert.equal(looksLikeInputRequest("已经请财务把对账单发到群里"), false, "已经请");
+	assert.equal(looksLikeInputRequest("已经麻烦同事把对账单发到群里"), false, "已经麻烦");
+	// lastComma must be the LAST comma: a completion word between two commas
+	// belongs to an earlier sub-clause.
+	assert.equal(looksLikeInputRequest("已同步，刚才那条作废，最新的验证码发到群里就行"), true, "last comma, not first");
+	// 刚好 is a false friend of 刚 (P3).
+	assert.equal(looksLikeInputRequest("刚好把验证码发到群里就行"), true, "刚好 ≠ 刚");
+	assert.equal(looksLikeInputRequest("刚刚把验证码发到群里"), false, "刚刚 is a completion word");
+});
