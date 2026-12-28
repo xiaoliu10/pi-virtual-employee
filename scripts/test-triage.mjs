@@ -558,6 +558,65 @@ test("looksLikeInputRequest: v3 — signal is CLAUSE-local (review 563c2b2c P1-2
 	// …and the same markers inside ONE clause do authorise.
 	assert.equal(looksLikeInputRequest("请你把报表发到群里。"), true);
 	assert.equal(looksLikeInputRequest("在群里回复验证码就行。"), true);
-	assert.equal(looksLikeInputRequest("报表发到群里，已同步。"), false, "已同步 after the destination");
-	assert.equal(looksLikeInputRequest("报表发到群里，已查收。"), false, "已查收 after the destination");
+	// Isolate the after-veto (a marker is present, so ONLY 已同步/已查收 keeps these false).
+	assert.equal(looksLikeInputRequest("把验证码发到群里，已同步。"), false, "已同步 after the destination");
+	assert.equal(looksLikeInputRequest("把验证码发到群里，已查收。"), false, "已查收 after the destination");
+});
+
+test("looksLikeInputRequest: v4 — subject switch to the user keeps the ask (review c8e93ddf P1-A)", () => {
+	// v3 scanned the whole clause for 我 and vetoed the worker's most natural
+	// wording (describe being stuck, then ask the user to post) — e2e proved the
+	// bare code fell to the foreground again. A 你/您 after the last self
+	// reference means the subject is the user.
+	for (const ask of [
+		"我这边卡在验证码了，你把验证码发到群里",
+		"我这边卡在验证码了，你把验证码发到群里就行",
+		"我们这边已经重发了验证码，你把新码发到群里即可",
+		"报告已发到群里。我这边继续等待，你把新码发到群里",
+		"我这边卡在验证码了，请在群里回复验证码", // explicit marker path is never self-vetoed
+	]) {
+		assert.equal(looksLikeInputRequest(ask), true, ask);
+	}
+	// …while a genuine self-commitment (no subject switch) stays a report.
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，再把结果发到群里。"), false);
+	assert.equal(looksLikeInputRequest("本人把结果发到群里"), false, "本人 alone");
+	assert.equal(looksLikeInputRequest("这边把结果发到群里"), false, "这边 alone");
+});
+
+test("looksLikeInputRequest: v4 — completion words are bounded to their sub-clause / object (review c8e93ddf P1-B)", () => {
+	// Completion word INSIDE the 把-object modifies a noun — not a report.
+	for (const ask of [
+		"把之前收到的验证码发到群里",
+		"把之前那条短信里的验证码发到群里就行",
+		"把登录成功的截图发到群里就行",
+		"把支付成功的页面截图发到群里",
+		"把刚收到的验证码发到群里",
+	]) {
+		assert.equal(looksLikeInputRequest(ask), true, ask);
+	}
+	// Completion word before the last comma belongs to the previous sub-clause.
+	for (const ask of [
+		"已同步旧记录，把新验证码发到群里就行",
+		"刚才那条作废，最新的验证码发到群里就行", // the screenshot's 「旧码作废」 context
+		"验证码已发给你，把收到的回复到群里就行",
+		"日报已发到群里，把验证码发到群里",
+		"登录成功，把截图发到群里",            // 成功 alone is not a completion marker
+	]) {
+		assert.equal(looksLikeInputRequest(ask), true, ask);
+	}
+	// …but a completion word in the SAME sub-clause before the verb is a report.
+	assert.equal(looksLikeInputRequest("之前把收到的验证码发到群里"), false);
+	assert.equal(looksLikeInputRequest("请查收，日报已发到群里。"), false);
+	assert.equal(looksLikeInputRequest("刚把结果发到群里"), false, "刚 alone");
+	assert.equal(looksLikeInputRequest("已请财务同事把对账单发到群里"), false, "已请 = already requested (completed marker is no override)");
+	// 已 inside 已知 is a false friend, not a completion marker.
+	assert.equal(looksLikeInputRequest("已知问题清单发到群里即可"), true, "已知 ≠ 已 + verb");
+	// 成功 removed from the completion list: an ask after a success note is an ask.
+	assert.equal(looksLikeInputRequest("登录成功了，把结果发到群里。"), true, "成功 is not treated as completion (documented trade-off)");
+});
+
+test("looksLikeInputRequest: v4 — negation-tail variants pinned (surviving mutations M10)", () => {
+	for (const negated of ["无需发到群里，私聊即可", "不必发到群里，私聊就行", "不需要发到群里，发我即可"]) {
+		assert.equal(looksLikeInputRequest(negated), false, negated);
+	}
 });
