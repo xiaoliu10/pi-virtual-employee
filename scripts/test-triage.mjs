@@ -656,3 +656,36 @@ test("looksLikeInputRequest: v5 — completed explicit markers and comma selecti
 	assert.equal(looksLikeInputRequest("刚好把验证码发到群里就行"), true, "刚好 ≠ 刚");
 	assert.equal(looksLikeInputRequest("刚刚把验证码发到群里"), false, "刚刚 is a completion word");
 });
+
+test("looksLikeInputRequest: v6 — 刚好 is a completion adverb unless an ask tail rescues it (review 94dab251 B1)", () => {
+	// v5's 刚(?!才|好) turned 刚好 reports into asks — e2e proved a bare token was
+	// then injected into a worker that never asked.
+	assert.equal(looksLikeInputRequest("刚好把结果发到群里"), false, "刚好 = just happened to post");
+	assert.equal(looksLikeInputRequest("刚好像把验证码发到群里"), false);
+	assert.equal(looksLikeInputRequest("刚好把刚收到的验证码发到群里"), false);
+	// An explicit ask tail (即可/就行/吧/一下/就可) rescues the genuine ask.
+	assert.equal(looksLikeInputRequest("刚好把验证码发到群里就行"), true);
+	assert.equal(looksLikeInputRequest("刚好把验证码发到群里即可"), true);
+	// 刚刚 stays a completion word; 刚才/刚 keep their own behaviour.
+	assert.equal(looksLikeInputRequest("刚刚把验证码发到群里"), false);
+	assert.equal(looksLikeInputRequest("刚才把结果发到群里"), false);
+	assert.equal(looksLikeInputRequest("刚把结果发到群里"), false);
+});
+
+test("looksLikeInputRequest: v6 — topic-comment subject in the previous sub-clause (review 94dab251 B2)", () => {
+	// v5's comma window cut the 你 that carries the 把-clause subject in a
+	// topic-comment structure — the bare code fell back to the foreground.
+	for (const ask of [
+		"我这边卡住了，你方便的话，把验证码发到群里",
+		"我这边还在等，你看到短信后，把验证码发到群里",
+		"我们这边重发了，你那边确认下，把新码发到群里",
+		"我这边卡住了，你如果看到了，就把验证码发到群里",
+		"我这边卡住了，您方便的话，把验证码发到群里",
+	]) {
+		assert.equal(looksLikeInputRequest(ask), true, ask);
+	}
+	// …but a sub-clause that names the worker as the actor stays a report.
+	assert.equal(looksLikeInputRequest("我先跑完，你看我这边把结果发到群里"), false, "我这边 inside the 你 sub-clause");
+	assert.equal(looksLikeInputRequest("你先别急，我把结果发到群里。"), false, "我 after the 你 sub-clause");
+	assert.equal(looksLikeInputRequest("我把结果发到群里，你看一下"), false, "你 after the destination");
+});

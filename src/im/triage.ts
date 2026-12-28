@@ -249,7 +249,7 @@ const GROUP_ASK_SELF_ACTOR_RE = /(我|我们|本人|这边)/g;
 const GROUP_ASK_RELAY_RE = /转$/;
 /** Completion words that make the sub-clause a REPORT when they precede the
  *  destination with no live request marker after them. */
-const GROUP_ASK_DONE_MARK_RE = /(已经|已(?!知)|刚(?!才|好)|刚才|之前)/g;
+const GROUP_ASK_DONE_MARK_RE = /(已经|已(?!知)|刚才|之前|刚)/g;
 const GROUP_ASK_DONE_AFTER_RE = /(?:请查收|已查收|已完成|已发送|已发出|已同步|已发)/;
 const GROUP_SENTENCE_BREAK_RE = /[。！？!?\n；;]/;
 
@@ -307,20 +307,43 @@ function looksLikeGroupAsk(tail: string): boolean {
 				// and a 你 before the last comma belongs to the previous sub-clause.
 				const headComma = Math.max(head.lastIndexOf("，"), head.lastIndexOf(","));
 				const afterSelf = head.slice(Math.max(lastSelf + selfLen, headComma + 1));
-				if (lastSelf >= 0 && !/[你您](?!的)/.test(afterSelf)) continue;
+				let switchToUser = /[你您](?!的)/.test(afterSelf);
+				if (!switchToUser) {
+					// Topic-comment (review 94dab251 B2): the subject may sit in the
+					// PREVIOUS sub-clause (「我这边卡住了，你方便的话，把验证码发到群里」).
+					// Count it only when a sub-clause STARTS with 你/您 and neither that
+					// sub-clause nor anything after it names the worker as the actor.
+					const parts = head.split(/[，,]/);
+					for (let i = 0; i < parts.length; i++) {
+						const part = parts[i] ?? "";
+						if (!/^[你您](?!的)/.test(part)) continue;
+						let selfInside = false;
+						for (const _ of part.matchAll(GROUP_ASK_SELF_ACTOR_RE)) { selfInside = true; break; }
+						let selfAfter = false;
+						for (const _ of parts.slice(i + 1).join("，").matchAll(GROUP_ASK_SELF_ACTOR_RE)) { selfAfter = true; break; }
+						if (!selfInside && !selfAfter) { switchToUser = true; break; }
+					}
+				}
+				if (lastSelf >= 0 && !switchToUser) continue;
 			}
 		}
 		// (4) completion word in the same sub-clause before the destination.
 		const lastComma = Math.max(clauseBefore.lastIndexOf("，"), clauseBefore.lastIndexOf(","),
 			clauseBefore.lastIndexOf("："), clauseBefore.lastIndexOf(":"));
 		let lastDone = -1;
+		let lastDoneIsJust = false;
 		for (const d of clauseBefore.matchAll(GROUP_ASK_DONE_MARK_RE)) {
 			const at = d.index ?? -1;
 			if (markerKind === "ba" && at > markerIndex) continue; // inside the 把-object: modifies a noun
 			if (at < lastComma) continue; // belongs to the previous sub-clause
 			lastDone = at;
+			// 刚好 is a real completion adverb (「刚好把结果发到群里」 = just posted),
+			// but it also opens genuine asks (「刚好把验证码发到群里就行」) — those
+			// carry an after-marker, so only an explicit ask tail rescues it
+			// (review 94dab251 B1: v5's 刚(?!才|好) turned 刚好 reports into asks).
+			lastDoneIsJust = d[0] === "刚" && clauseBefore[at + 1] === "好";
 		}
-		if (lastDone >= 0 && !GROUP_ASK_EXPLICIT_LIVE_RE.test(clauseBefore.slice(lastDone))) continue;
+		if (lastDone >= 0 && !GROUP_ASK_EXPLICIT_LIVE_RE.test(clauseBefore.slice(lastDone)) && !(lastDoneIsJust && afterAsk)) continue;
 		return true;
 	}
 	return false;
