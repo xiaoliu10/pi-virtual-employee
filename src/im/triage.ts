@@ -189,13 +189,214 @@ export function isBareContextToken(text: string): boolean {
  * (worker deliveries are push-only since 0.2.208, they never enter the chat
  * history), so the model answered 「这串数字我这边没有对应的上下文」. */
 const INPUT_REQUEST_RE = /(发给我|发我一下|(?<!提示|要求|让)请输入|请填写|请提供|需要你(提供|回复|发送|发我|确认|补充|上传)|回复我|回我一下|把.{0,24}发给我|收到.{0,12}(后|再)(我)?(立刻|马上|就|再)?(继续|执行|完成|用它))/;
+
+/**
+ * GROUP-chat asks (field 2026-12-28, Nova group) — v4 after reviews 25432f8a /
+ * 563c2b2c / c8e93ddf. The SAME interactive pause worded for a group — 「把验证
+ * 码回复到群里，我立即完成登录」「验证码请发到群里」「在群里回复验证码即可」.
+ * Every branch of INPUT_REQUEST_RE above is single-chat shaped (发给我/请提供/
+ * 需要你…), so a group ask missed the ask-then-settled handoff entirely and the
+ * user's bare code fell to the foreground, which holds none of the worker's
+ * execution context (worker deliveries are push-only since 0.2.208):
+ * 「上下文里没有正在等待输入的任务」.
+ *
+ * Discipline: a MISSED ask fails open toward the foreground (pre-fix
+ * behaviour), but a FALSE POSITIVE routes a bare token into a worker that never
+ * asked — the 2026-11-08/11-10 incident class. So every ask must survive ALL of:
+ *
+ *  1. EVERY destination match is examined (matchAll); a vetoed report never
+ *     hides a later genuine ask (review ①).
+ *  2. The destination is the GROUP ITSELF — 群 must be followed by 里/内/中 or
+ *     a non-word boundary, so 群文件/群公告/群待办/群直播/群友/群主 never match (②).
+ *  3. Completion wording AFTER the destination vetoes it (了/请查收/已完成/
+ *     已发送/已同步/已发), and relay wording right before it (转发到群里) (③).
+ *  4. A completion word (已/已经/刚/刚才/之前) in the SAME sub-clause before the
+ *     destination makes it a report — 「已把结果发到群里」「刚把结果发到群里」
+ *     「之前把收到的验证码发到群里」 — unless an explicit request marker follows
+ *     it that is not itself completed (已请… is a report too). Bounded (review
+ *     c8e93ddf P1-B): a completion word INSIDE the 把-object modifies a noun
+ *     (「把之前收到的验证码发到群里」「把登录成功的截图发到群里」) and one before
+ *     the last comma belongs to the previous sub-clause (「已同步旧记录，把新
+ *     验证码发到群里就行」「刚才那条作废，最新的验证码发到群里就行」).
+ *  5. A request marker must exist in the ask CLAUSE (sentence-local), before
+ *     the destination or right after it (即可/就行/吧/一下/就可) (⑤).
+ *  6. Negation vetoes BOTH authorisation paths: 不用/别/不要 immediately before
+ *     the marker (不用把/别把) or immediately before the destination verb when
+ *     only an after-marker authorises (「不用发到群里，私聊即可」) (review P0-2).
+ *  7. A 把/将 clause whose subject is the worker itself is a self-commitment,
+ *     not a request (「我先把数据拉下来，再把结果发到群里」) — unless an explicit
+ *     request marker precedes the 把 (「我请你把验证码发到群里」) or the subject
+ *     has switched to the user before the 把 (「我这边卡在验证码了，你把验证码
+ *     发到群里」) (review c8e93ddf P1-A). The switch must be a REAL one: 你/您
+ *     after both the last self reference and the last comma in the clause, and
+ *     not possessive (「我先把你的那份数据拉下来，再把结果发到群里」 stays a
+ *     self-commitment — review 1a5a3b7b P1).
+ */
+const GROUP_DEST_ASK_RE = /(?:发|回复|贴|粘)(?:到|在|进)?\s*(?:本|我们|这个|该|咱|QQ)?\s*群(?:里|内|中|(?![\u4e00-\u9fa5A-Za-z0-9]))|群(?:里|内|中)(?:回复|发|贴|粘|回)/g;
+/** Request markers; the LAST one in the clause decides the shape. */
+const GROUP_ASK_MARKER_RE = /(请|麻烦|劳驾|烦请|需要你|务必|记得|把|将)/g;
+const GROUP_ASK_EXPLICIT_RE = /(请|麻烦|劳驾|烦请|需要你|务必|记得)/;
+/** An explicit marker that is itself completed (已请/已经请) is a report, not
+ *  an override of the completion veto. */
+const GROUP_ASK_EXPLICIT_LIVE_RE = /(?<!已)(?<!已经)(请|麻烦|劳驾|烦请|需要你|务必|记得)/;
+const GROUP_ASK_AFTER_RE = /(即可|就行|吧|一下|就可)/;
+/** Negation immediately before a request marker (「别急，请把…」 is an ask). */
+const GROUP_ASK_NEGATION_RE = /(?:不用|不要|无需|不必|不需要|别|甭)(?:把|将|请|麻烦|需要你|务必|记得)/;
+/** Negation immediately before the destination when only an after-marker
+ *  authorises the clause (「不用发到群里，私聊即可」). */
+const GROUP_ASK_NEGATION_TAIL_RE = /(?:不用|不要|无需|不必|不需要|别|甭)$/;
+const GROUP_ASK_SELF_ACTOR_RE = /(我|我们|本人|这边)/g;
+/** The worker's own deliverables. When a 把-object is one of these, the clause
+ *  reports the worker's own output rather than asking the user for input. */
+const GROUP_WORKER_OUTPUT_RE = /(结果|报表|报告|日报|周报|对账单|清单|分析|总结|明细|汇总|通知|结论|成果|产出)/;
+// Data and documents may belong to either party. An inferred subject change
+// needs an active wait followed immediately by a condition addressed to the
+// user. A past timeout, a recovery or a reassurance cannot supply that pair.
+const GROUP_WORKER_OUTPUT_AMBIG_RE = /数据|文档/;
+const GROUP_CURRENT_WAIT_RE = /^(?:我(?:们)?(?:这边)?|这边|本人)(?:现在|目前)?(?:还|一直|仍然|仍)?(?:卡住了?|卡在[^，,]{1,8}|在等(?:待)?|没收到|收不到|等不到)(?:了)?$/;
+const GROUP_USER_CONDITION_RE = /^[你您](?:那边)?(?:也)?(?:方便(?:的话|时)?|有空(?:的话|时)?|有消息了|收到后|拿到后)$/;
+
+function asksForSharedInput(head: string): boolean {
+	const parts = head.split(/[，,]/).map((part) => part.trim());
+	// Only the LAST TWO sub-clauses before 把 decide: a current first-person
+	// wait followed by a condition addressed to the user. Filler between them
+	// and 把 (帮忙/那就) is allowed — the self-actor check still vetoes
+	// 「你方便的话，我再把…」.
+	return GROUP_USER_CONDITION_RE.test(parts.at(-2) ?? "")
+		&& GROUP_CURRENT_WAIT_RE.test(parts.at(-3) ?? "");
+}
+/** Asides that look like a topic but are independent comments about something
+ *  else — they never switch the subject of the 把 clause. */
+const GROUP_ASIDE_RE = /(看一下|看下|看看|放心|别急|稍等|稍候|你那边也|你放心|说的对|说的没错|说了算)/;
+const GROUP_ASK_RELAY_RE = /转$/;
+/** Completion words that make the sub-clause a REPORT when they precede the
+ *  destination with no live request marker after them. */
+const GROUP_ASK_DONE_MARK_RE = /(已经|已(?!知)|刚才|之前|刚)/g;
+const GROUP_ASK_DONE_AFTER_RE = /(?:请查收|已查收|已完成|已发送|已发出|已同步|已发)/;
+const GROUP_SENTENCE_BREAK_RE = /[。！？!?\n；;]/;
+
+function looksLikeGroupAsk(tail: string): boolean {
+	for (const m of tail.matchAll(GROUP_DEST_ASK_RE)) {
+		const start = m.index ?? 0;
+		const end = start + m[0].length;
+		// Sentence-local windows: wording in an earlier sentence neither vetoes
+		// nor authorises the ask in the last one.
+		const beforeRaw = tail.slice(Math.max(0, start - 24), start);
+		// The after-window stops at the NEXT destination: completion wording that
+		// belongs to a later clause (「…发到群里，日报已发到群里」) says nothing
+		// about THIS destination and must not veto the ask in front of it.
+		const rest = tail.slice(end);
+		const nextDest = new RegExp(GROUP_DEST_ASK_RE.source, "g").exec(rest);
+		const afterRaw = rest.slice(0, Math.min(12, nextDest ? nextDest.index : rest.length));
+		let cut = 0;
+		for (let i = 0; i < beforeRaw.length; i++) {
+			if (GROUP_SENTENCE_BREAK_RE.test(beforeRaw[i] as string)) cut = i + 1;
+		}
+		const clauseBefore = beforeRaw.slice(cut);
+		const afterBreak = afterRaw.search(GROUP_SENTENCE_BREAK_RE);
+		const clauseAfter = afterBreak >= 0 ? afterRaw.slice(0, afterBreak) : afterRaw;
+		// (3) adjacency vetoes around the destination itself.
+		const pre1 = tail.slice(Math.max(0, start - 1), start);
+		if (GROUP_ASK_RELAY_RE.test(pre1)) continue;
+		if (/^了/.test(afterRaw) || GROUP_ASK_DONE_AFTER_RE.test(clauseAfter)) continue;
+		// (5) a request marker must exist in the ask clause (before or after).
+		let markerKind: "explicit" | "ba" | null = null;
+		let markerIndex = -1;
+		for (const mm of clauseBefore.matchAll(GROUP_ASK_MARKER_RE)) {
+			markerKind = mm[1] === "把" || mm[1] === "将" ? "ba" : "explicit";
+			markerIndex = mm.index ?? -1;
+		}
+		const afterAsk = GROUP_ASK_AFTER_RE.test(clauseAfter);
+		if (!markerKind && !afterAsk) continue;
+		// (6) negation vetoes BOTH authorisation paths.
+		if (GROUP_ASK_NEGATION_RE.test(clauseBefore)) continue;
+		if (!markerKind && GROUP_ASK_NEGATION_TAIL_RE.test(clauseBefore)) continue;
+		// (7) 把/将 clause: the worker itself must not be the subject.
+		if (markerKind === "ba") {
+			const head = clauseBefore.slice(0, markerIndex);
+			// (review 247d3f13, variant C) the 把-object between 把/将 and the
+			// destination tells report from ask: when it is the worker's OWN output
+			// (结果/报表/报告/数据/对账单/明细/汇总/结论…), a 你-initial sub-clause is
+			// a comment, not the subject — self-commitments must never route a bare
+			// token. Scoped to the topic-comment switch ONLY: a direct-window switch
+			// (「我先跑完对账然后你那边把结果发到群里」) is a genuine ask and stays.
+			const objectText = clauseBefore.slice(markerIndex + 1);
+			const objectIsWorkerOutput = GROUP_WORKER_OUTPUT_RE.test(objectText)
+				|| (GROUP_WORKER_OUTPUT_AMBIG_RE.test(objectText) && !asksForSharedInput(head));
+			if (!GROUP_ASK_EXPLICIT_RE.test(head)) {
+				// Never .test() a /g module regex (lastIndex leaks across calls):
+				// derive the last self reference from matchAll instead.
+				let lastSelf = -1;
+				let selfLen = 0;
+				for (const sm of head.matchAll(GROUP_ASK_SELF_ACTOR_RE)) {
+					lastSelf = sm.index ?? -1;
+					selfLen = sm[0].length;
+				}
+				// Subject switched to the user after the last self reference — but only
+				// a real subject switch counts: 你的/您的 is a possessive inside the
+				// worker's own clause (「我先把你的那份数据拉下来，再把结果发到群里」),
+				// and a 你 before the last comma belongs to the previous sub-clause.
+				const headComma = Math.max(head.lastIndexOf("，"), head.lastIndexOf(","));
+				const afterSelf = head.slice(Math.max(lastSelf + selfLen, headComma + 1));
+				let switchToUser = /[你您](?!的)/.test(afterSelf);
+				if (!switchToUser) {
+					// Topic-comment (review 94dab251 B2): the subject may sit in the
+					// PREVIOUS sub-clause (「我这边卡住了，你方便的话，把验证码发到群里」).
+					// Count it only when a sub-clause STARTS with 你/您 and neither that
+					// sub-clause nor anything after it names the worker as the actor.
+					const parts = head.split(/[，,]/);
+					for (let i = 0; i < parts.length; i++) {
+						const part = parts[i] ?? "";
+						if (!/^[你您](?!的)/.test(part)) continue;
+						// (review 4354b7ac) 「你看一下」「你放心」「你那边也确认了」 are
+						// asides, not the 把-clause subject — they must never switch it.
+						// (review bb543488) a CONDITION/TOPIC whitelist was too narrow:
+						// 「你发一份就行」「你那边有消息了」「你也方便的话」 are genuine
+						// asks even without a generic topic keyword.
+						if (GROUP_ASIDE_RE.test(part)) continue;
+						// (review bb543488 #1) the worker's own subject may still govern
+						// the 把 clause: a self word inside this sub-clause
+						// (「你看到后我核对一下」) or after it
+						// (「你方便的话，我再把结果发到群里」) keeps it a self-commitment.
+						let selfInside = false;
+						for (const _ of part.matchAll(GROUP_ASK_SELF_ACTOR_RE)) { selfInside = true; break; }
+						let selfAfter = false;
+						for (const _ of parts.slice(i + 1).join("，").matchAll(GROUP_ASK_SELF_ACTOR_RE)) { selfAfter = true; break; }
+						if (!selfInside && !selfAfter && !objectIsWorkerOutput) { switchToUser = true; break; }
+					}
+				}
+				if (lastSelf >= 0 && !switchToUser) continue;
+			}
+		}
+		// (4) completion word in the same sub-clause before the destination.
+		const lastComma = Math.max(clauseBefore.lastIndexOf("，"), clauseBefore.lastIndexOf(","),
+			clauseBefore.lastIndexOf("："), clauseBefore.lastIndexOf(":"));
+		let lastDone = -1;
+		let lastDoneIsJust = false;
+		for (const d of clauseBefore.matchAll(GROUP_ASK_DONE_MARK_RE)) {
+			const at = d.index ?? -1;
+			if (markerKind === "ba" && at > markerIndex) continue; // inside the 把-object: modifies a noun
+			if (at < lastComma) continue; // belongs to the previous sub-clause
+			lastDone = at;
+			// 刚好 is a real completion adverb (「刚好把结果发到群里」 = just posted),
+			// but it also opens genuine asks (「刚好把验证码发到群里就行」) — those
+			// carry an after-marker, so only an explicit ask tail rescues it
+			// (review 94dab251 B1: v5's 刚(?!才|好) turned 刚好 reports into asks).
+			lastDoneIsJust = d[0] === "刚" && clauseBefore[at + 1] === "好";
+		}
+		if (lastDone >= 0 && !GROUP_ASK_EXPLICIT_LIVE_RE.test(clauseBefore.slice(lastDone)) && !(lastDoneIsJust && afterAsk)) continue;
+		return true;
+	}
+	return false;
+}
+
 export function looksLikeInputRequest(text: string): boolean {
 	const t = (text ?? "").trim();
 	if (!t) return false;
 	// Tail window only (review 20886054 P1-1/P2-1): bounds cost on any length
 	// and matches the semantics — the ask is the last thing that was said.
 	const tail = t.length > 160 ? t.slice(-160) : t;
-	return INPUT_REQUEST_RE.test(tail);
+	return INPUT_REQUEST_RE.test(tail) || looksLikeGroupAsk(tail);
 }
 
 /** Option markers a choice list uses. Accepts the shapes the worker actually

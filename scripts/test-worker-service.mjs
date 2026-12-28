@@ -1306,3 +1306,46 @@ test("the run's dedicated notifier is registered while alive and gone when settl
 	assert.ok(during && during.alive === true, "the registry must hold the entry while the run is alive");
 	assert.equal(service.hasActiveNotifier(cid), false, "the registry entry must die with the run");
 });
+
+test("group 把-clause phrasing: asks capture bare tokens, self-commitment reports never do (cold done worker, real routing)", async () => {
+	// The bare-token gate consults looksLikeInputRequest(recent.result) for a
+	// stone-cold done worker. Every direction here is verified through the REAL
+	// inject path — not just the classifier — so a classifier drift that would
+	// route a bare token into a worker that never asked fails this test.
+	const past = Date.now() - 4 * 24 * 60 * 60_000;
+	const cases = [
+		["我这边卡住了，你方便的话，把验证码发到群里。", true],
+		["我这边卡住了，你方便的话，把数据发到群里。", true],
+		["我这边卡住了，你方便的话，帮忙把数据发到群里。", true],
+		["我这边卡住了，你方便的话，把文档发到群里", true],
+		["我这边还在等，你那边有消息了，把文档发到群里", true],
+		["把验证码回复到群里，我立即完成登录", true],
+		["我这边还没收到，您方便的话，将数据发到群里", true],
+		["我刚才卡住了，现在恢复了，你不用管，把数据发到群里", false],
+		["我这边卡住了，你不用管，把数据发到群里", false],
+		["我这边超时后重试成功，你别管，把文档发到群里", false],
+		["我这边没卡住，你不用急，把文档发到群里", false],
+		["我这边没卡住，你方便的话，把数据发到群里", false],
+		["我这边卡住了，现在恢复了，你方便的话，把文档发到群里", false],
+		["我这边卡住了，你方便的话，你不用管，把数据发到群里", false],
+		["我这边在等，你也确认过了，把文档发到群里", false],
+		["请以最新一条短信为准，把验证码回复到群里，我立即完成登录。", true],
+		["我先把数据拉下来，你不用管，把结果发到群里。", false],
+		["我按你说的做完了，你也确认过了，把结果发到群里。", false],
+		["我先把数据拉下来，你看一下，再把结果发到群里。", false],
+		["我先把数据拉下来，你别管，把结果发到群里。", false],
+		["我先把数据拉下来，你不用急，把结果发到群里。", false],
+		["我先把数据拉下来，你也确认下，再把结果发到群里。", false],
+		["我按你说的做完了，你处理完了，把结果发到群里。", false],
+	];
+	for (const [result, want] of cases) {
+		const { h, service } = harness({ service: { keepAliveMinutes: 0 } });
+		h.db.prepare(`INSERT INTO worker_tasks (id, instruction, source_conversation, created_by, status, result, max_minutes, conversation_id, created_at, started_at, finished_at)
+			VALUES ('wgrp', '登录并抓数据', 'dt:group:g1', 'ma1', 'done', ?, 30, 'worker:wgrp', ?, ?, ?)`).run(result, past, past, past);
+		const injected = await service.inject("dt:group:g1", "875055", "ma1");
+		assert.equal(injected, want, result);
+		await flush();
+		assert.deepEqual(h.sessions, want ? ["worker:wgrp"] : [], `${result} → opened sessions`);
+		assert.deepEqual(h.sends, want ? [{ session: { cid: "worker:wgrp" }, message: "875055" }] : [], `${result} → sends`);
+	}
+});

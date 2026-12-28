@@ -418,3 +418,404 @@ test("looksLikeChoiceRequest: digit / lowercase / full-width option shapes and f
 	// Inline (single-line) lists are intentionally unsupported (line-anchored grammar).
 	assert.equal(looksLikeChoiceRequest("A. 报告 B. 日志 C. 明细 选哪个？"), false, "single-line inline list is not detected by design");
 });
+
+test("looksLikeInputRequest: GROUP-chat asks match (field 2026-12-28 Nova group)", () => {
+	// The screenshot's exact wording: the worker's settled output asked the user
+	// to post the code IN THE GROUP; every INPUT_REQUEST_RE branch is single-chat
+	// shaped (发给我/请提供/需要你…), so this missed the ask-then-settled handoff
+	// and the bare code fell to a foreground with no worker context.
+	const field = "✅ 验证码已重新发送：\n• 旧等待进程已终止（PID 2036，已确认退出）\n• 新一轮登录已发起：账号回填校验通过，「获取验证码」点击成功，页面进入 53 秒倒计时\n• 脚本继续等待验证码（15 分钟窗口）\n\n请以最新一条短信为准（旧码作废），把验证码回复到群里，我立即完成登录。";
+	assert.equal(looksLikeInputRequest(field), true, "截图原话（把验证码回复到群里）必须命中");
+	assert.equal(looksLikeInputRequest("请把验证码发到群里"), true);
+	assert.equal(looksLikeInputRequest("验证码请回复到群里"), true);
+	assert.equal(looksLikeInputRequest("把验证码发到群里就行"), true);
+	assert.equal(looksLikeInputRequest("在群里回复验证码即可"), true, "after-destination marker (即可)");
+	assert.equal(looksLikeInputRequest("麻烦在群里发一下验证码"), true);
+	assert.equal(looksLikeInputRequest("把口令贴到群内，我马上用它继续"), true);
+	// Colloquial shapes the v1 regex missed (review P2): no preposition, determiners, 回.
+	assert.equal(looksLikeInputRequest("验证码发群里就行"), true, "no preposition");
+	assert.equal(looksLikeInputRequest("请把验证码发到我们群里"), true, "determiner 我们群");
+	assert.equal(looksLikeInputRequest("在群里回一下验证码"), true, "回 as the ask verb");
+	// Review P1-2: 已/别/分享/同步 near the destination must NOT kill a real ask.
+	assert.equal(looksLikeInputRequest("验证码已发，请回复到群里"), true, "已 not adjacent to the dest verb");
+	assert.equal(looksLikeInputRequest("别急，请把验证码发到群里"), true, "别急 is not a negation of the ask");
+	assert.equal(looksLikeInputRequest("已同步，请把验证码发到群里"), true);
+	assert.equal(looksLikeInputRequest("分享完，请把码发到群里"), true);
+	assert.equal(looksLikeInputRequest("我请你把验证码发到群里"), true, "explicit 请 outranks the self-actor veto");
+});
+
+test("looksLikeInputRequest: group REPORTS never match (review 25432f8a E-class false positives)", () => {
+	// v1 matched these and routed bare tokens into workers that never asked —
+	// the 2026-11-08/11-10 incident class. Each must stay false.
+	assert.equal(looksLikeInputRequest("我把结果发到群里了，请查收。"), false, "E1 self-actor + 了 + 请查收");
+	assert.equal(looksLikeInputRequest("我马上把结果发到群里。"), false, "E2 self-commitment");
+	assert.equal(looksLikeInputRequest("报表发到群里了，请查收。"), false, "E3 trailing 了/请查收");
+	assert.equal(looksLikeInputRequest("我在群里发了通知，请查收。"), false, "E4 trailing 了");
+	assert.equal(looksLikeInputRequest("群里发了个通知，请查收。"), false, "E8 no ask marker + 了");
+	assert.equal(looksLikeInputRequest("把验证码发到群里了，已完成。"), false, "completion after the destination");
+	assert.equal(looksLikeInputRequest("报告已🔒🔒🔒🔒发到群里，请查收。"), false, "emoji must not push 请查收 out of the veto");
+	// Destination must be the GROUP ITSELF (review P0-2).
+	assert.equal(looksLikeInputRequest("请把文件发到群文件里"), false, "群文件 is not the group");
+	assert.equal(looksLikeInputRequest("请把结果贴到群公告"), false, "群公告 is not the group");
+	assert.equal(looksLikeInputRequest("请回复群友"), false, "群友 is not the group");
+	// Relay / completion-before / negation.
+	assert.equal(looksLikeInputRequest("报表转发到群里了。"), false, "relay verb 转发");
+	// Relay isolated: 请 is an explicit marker and nothing else vetoes it, so only
+	// the relay guard keeps this completion report out (mutation M8).
+	assert.equal(looksLikeInputRequest("请查收，报表转发到群里。"), false, "relay guard is the only veto here");
+	assert.equal(looksLikeInputRequest("请查收，日报已发到群里。"), false, "已 adjacent to the dest verb");
+	assert.equal(looksLikeInputRequest("不用把验证码发到群里，我改用免密登录。"), false, "negated ask");
+	assert.equal(looksLikeInputRequest("别把码发到群里，直接私聊我。"), false, "别把… negation");
+	// Outbound / mass-send / bare mention.
+	assert.equal(looksLikeInputRequest("报表已生成，请把文件转发给财务组即可。"), false, "outbound 转发给…组 (existing guard)");
+	assert.equal(looksLikeInputRequest("请群发通知给全员。"), false, "群发 = mass send");
+	assert.equal(looksLikeInputRequest("本轮巡检覆盖 3 个群，异常 0 条。"), false, "report mentioning 群");
+	assert.equal(looksLikeInputRequest("报表发到群里。"), false, "destination but NO request marker (signal gate)");
+	// Single-chat asks and the tail-anchor contract stay unchanged.
+	assert.equal(looksLikeInputRequest("请把验证码发给我"), true, "single-chat ask unchanged");
+	const pad = "报表明细：" + "甲乙丙丁戊己庚辛壬癸".repeat(250) + "。";
+	assert.equal(looksLikeInputRequest("中途在群里回复验证码即可。" + pad + "全部完成，报表已生成。"), false, "stale mid-report group ask");
+});
+
+test("looksLikeInputRequest: EVERY group destination is examined (review P1-1 report-then-ask)", () => {
+	// v1 vetoed the FIRST destination and returned false for the whole text,
+	// so the headline incident shape (report to the group, THEN ask) still missed.
+	assert.equal(looksLikeInputRequest("报告已发到群里。另外请把验证码回复到群里，我立即完成登录。"), true, "vetoed report must not hide a later ask");
+	assert.equal(looksLikeInputRequest("报表转发到群里了。请把验证码贴到群里。"), true);
+	assert.equal(looksLikeInputRequest("日报已发到群里，周报已发到群里，请把验证码发到群里。"), true);
+	assert.equal(looksLikeInputRequest("请把验证码发到群里，日报已发到群里。"), true, "ask first (control)");
+	// …but a report whose ONLY group mention is completed stays false.
+	assert.equal(looksLikeInputRequest("日报已发到群里，周报已发到群里。"), false);
+});
+
+test("looksLikeInputRequest: v3 — 把-phrase completion reports are reports (review 563c2b2c P0-1)", () => {
+	// v2 read the completion veto from a 3-char window before the destination
+	// verb; the 把-object sits between 已 and the verb, so these leaked as asks
+	// and a bare token was routed into a worker that never asked.
+	for (const report of [
+		"已把结果发到群里",
+		"已经把对账结果发到群里",
+		"刚才把结果发到群里",
+		"之前把结果发到群里",
+		"已成功把结果发到群里",
+		"已把验证码发到群里",
+		"已✅把结果发到群里",            // emoji inside the phrase must not shield 已
+		"报告已🔒🔒🔒🔒发到群里，请查收。", // now vetoed by 已 itself, not only by 请查收
+	]) {
+		assert.equal(looksLikeInputRequest(report), false, report);
+	}
+	// …while an explicit request AFTER the completion word keeps the ask alive.
+	assert.equal(looksLikeInputRequest("已同步，请把验证码发到群里"), true, "已 then 请");
+	assert.equal(looksLikeInputRequest("你已收到短信，请把验证码发到群里"), true);
+	assert.equal(looksLikeInputRequest("点击成功，请把验证码回复到群里"), true, "成功 then 请");
+	assert.equal(looksLikeInputRequest("之前说的那个码，请发到群里"), true);
+});
+
+test("looksLikeInputRequest: v3 — negation vetoes the after-marker path too (review 563c2b2c P0-2)", () => {
+	// v2 only ran the negation veto when a before-marker existed; a clause
+	// authorised by 即可/就行 alone slipped through — the worker explicitly told
+	// the user NOT to use the group, and a bare token was still routed to it.
+	for (const negated of [
+		"不用发到群里，私聊即可",
+		"别发到群里，私聊就行",
+		"不要发到群里，私发即可",
+		"不用发到群里，直接发我即可",
+		"甭发到群里，直接给我即可",
+	]) {
+		assert.equal(looksLikeInputRequest(negated), false, negated);
+	}
+	// Plain after-marker asks stay asks.
+	assert.equal(looksLikeInputRequest("验证码发群里就行"), true);
+	assert.equal(looksLikeInputRequest("在群里回复验证码吧"), true, "吧 marker");
+	assert.equal(looksLikeInputRequest("在群里回复验证码就可"), true, "就可 marker");
+});
+
+test("looksLikeInputRequest: v3 — self-commitment is caught anywhere before 把 (review 563c2b2c P1-1)", () => {
+	// v2 looked for 我 only within 6 chars of 把; a longer preamble leaked.
+	for (const self of [
+		"我先把东西整理一下然后把结果发到群里。",
+		"我先跑完对账然后把结果发到群里。",
+		"我先把数据拉下来，再把结果发到群里。",
+	]) {
+		assert.equal(looksLikeInputRequest(self), false, self);
+	}
+	// Explicit request marker before 把 overrides the self-actor veto.
+	assert.equal(looksLikeInputRequest("我请你把验证码发到群里"), true);
+	assert.equal(looksLikeInputRequest("我这边的对账已完成，请把验证码发到群里"), true);
+	// Other markers / verbs are pinned too (review P2 untested branches).
+	assert.equal(looksLikeInputRequest("请将验证码发到群里"), true, "将 as the ba marker");
+	assert.equal(looksLikeInputRequest("劳驾在群里发一下验证码"), true, "劳驾");
+	assert.equal(looksLikeInputRequest("务必在群里回复验证码"), true, "务必");
+	assert.equal(looksLikeInputRequest("记得在群里回复验证码"), true, "记得");
+});
+
+test("looksLikeInputRequest: v3 — signal is CLAUSE-local (review 563c2b2c P1-2)", () => {
+	// A marker in an earlier sentence must not authorise a destination that has
+	// none of its own (pins the clause-cut logic).
+	assert.equal(looksLikeInputRequest("请你帮我看看这个报表。报表发到群里。"), false, "earlier-sentence 请");
+	assert.equal(looksLikeInputRequest("在群里回复验证码。这样就行。"), false, "就行 lands in the NEXT sentence");
+	assert.equal(looksLikeInputRequest("在群里回复验证码；这样即可"), false, "； is a sentence break (accepted miss, documented)");
+	// …and the same markers inside ONE clause do authorise.
+	assert.equal(looksLikeInputRequest("请你把报表发到群里。"), true);
+	assert.equal(looksLikeInputRequest("在群里回复验证码就行。"), true);
+	// Isolate the after-veto (a marker is present, so ONLY 已同步/已查收 keeps these false).
+	assert.equal(looksLikeInputRequest("把验证码发到群里，已同步。"), false, "已同步 after the destination");
+	assert.equal(looksLikeInputRequest("把验证码发到群里，已查收。"), false, "已查收 after the destination");
+});
+
+test("looksLikeInputRequest: v4 — subject switch to the user keeps the ask (review c8e93ddf P1-A)", () => {
+	// v3 scanned the whole clause for 我 and vetoed the worker's most natural
+	// wording (describe being stuck, then ask the user to post) — e2e proved the
+	// bare code fell to the foreground again. A 你/您 after the last self
+	// reference means the subject is the user.
+	for (const ask of [
+		"我这边卡在验证码了，你把验证码发到群里",
+		"我这边卡在验证码了，你把验证码发到群里就行",
+		"我们这边已经重发了验证码，你把新码发到群里即可",
+		"报告已发到群里。我这边继续等待，你把新码发到群里",
+		"我这边卡在验证码了，请在群里回复验证码", // explicit marker path is never self-vetoed
+	]) {
+		assert.equal(looksLikeInputRequest(ask), true, ask);
+	}
+	// …while a genuine self-commitment (no subject switch) stays a report.
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，再把结果发到群里。"), false);
+	assert.equal(looksLikeInputRequest("本人把结果发到群里"), false, "本人 alone");
+	assert.equal(looksLikeInputRequest("这边把结果发到群里"), false, "这边 alone");
+});
+
+test("looksLikeInputRequest: v4 — completion words are bounded to their sub-clause / object (review c8e93ddf P1-B)", () => {
+	// Completion word INSIDE the 把-object modifies a noun — not a report.
+	for (const ask of [
+		"把之前收到的验证码发到群里",
+		"把之前那条短信里的验证码发到群里就行",
+		"把登录成功的截图发到群里就行",
+		"把支付成功的页面截图发到群里",
+		"把刚收到的验证码发到群里",
+	]) {
+		assert.equal(looksLikeInputRequest(ask), true, ask);
+	}
+	// Completion word before the last comma belongs to the previous sub-clause.
+	for (const ask of [
+		"已同步旧记录，把新验证码发到群里就行",
+		"刚才那条作废，最新的验证码发到群里就行", // the screenshot's 「旧码作废」 context
+		"验证码已发给你，把收到的回复到群里就行",
+		"日报已发到群里，把验证码发到群里",
+		"登录成功，把截图发到群里",            // 成功 alone is not a completion marker
+	]) {
+		assert.equal(looksLikeInputRequest(ask), true, ask);
+	}
+	// …but a completion word in the SAME sub-clause before the verb is a report.
+	assert.equal(looksLikeInputRequest("之前把收到的验证码发到群里"), false);
+	assert.equal(looksLikeInputRequest("请查收，日报已发到群里。"), false);
+	assert.equal(looksLikeInputRequest("刚把结果发到群里"), false, "刚 alone");
+	assert.equal(looksLikeInputRequest("已请财务同事把对账单发到群里"), false, "已请 = already requested (completed marker is no override)");
+	// 已 inside 已知 is a false friend, not a completion marker.
+	assert.equal(looksLikeInputRequest("已知问题清单发到群里即可"), true, "已知 ≠ 已 + verb");
+	// 成功 removed from the completion list: an ask after a success note is an ask.
+	assert.equal(looksLikeInputRequest("登录成功了，把结果发到群里。"), true, "成功 is not treated as completion (documented trade-off)");
+});
+
+test("looksLikeInputRequest: v4 — negation-tail variants pinned (surviving mutations M10)", () => {
+	for (const negated of ["无需发到群里，私聊即可", "不必发到群里，私聊就行", "不需要发到群里，发我即可"]) {
+		assert.equal(looksLikeInputRequest(negated), false, negated);
+	}
+});
+
+test("looksLikeInputRequest: v5 — 你的/您的 possessive is not a subject switch (review 1a5a3b7b P1)", () => {
+	// v4 let ANY 你/您 after the last self word through, so a possessive inside
+	// the worker's own clause turned a self-commitment into an ask — e2e proved a
+	// bare token was then routed into a worker that never asked.
+	assert.equal(looksLikeInputRequest("我先把你的那份数据拉下来，再把结果发到群里。"), false, "你的 as a possessive");
+	assert.equal(looksLikeInputRequest("我按你的要求跑完了，然后把结果发到群里。"), false, "你的 before the last comma");
+	// …while a genuine subject switch (also with 您, and after the last comma) stays an ask.
+	assert.equal(looksLikeInputRequest("我这边卡在验证码了，你把验证码发到群里"), true);
+	assert.equal(looksLikeInputRequest("我这边卡在验证码了，您把验证码发到群里"), true, "您 is supported");
+	assert.equal(looksLikeInputRequest("我先跑完对账然后你那边把结果发到群里"), true);
+	// A possessive AFTER the last comma is still the worker's own clause.
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，然后把你的那份结果发到群里。"), false, "你的 after the last comma");
+	// A bare 你 BEFORE the last comma belongs to the previous sub-clause.
+	assert.equal(looksLikeInputRequest("我先看你发的截图，然后把结果发到群里。"), false, "你 before the last comma");
+	// Possessive INSIDE the window (after the last comma, before the last 把).
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，按你的要求把结果发到群里。"), false, "你的 inside the switch window");
+	// Two commas: a bare 你 between them belongs to an earlier sub-clause.
+	assert.equal(looksLikeInputRequest("我按你说的做完了，然后你那边也确认了，最后把结果发到群里。"), false, "你 between commas");
+	// 你 before the last comma / 你 as the subject of the worker's own action stays a report.
+	assert.equal(looksLikeInputRequest("你先别急，我把结果发到群里。"), false);
+	assert.equal(looksLikeInputRequest("我把结果发到群里，你看一下"), false);
+	assert.equal(looksLikeInputRequest("我把结果发到群里，你看下吧"), false);
+});
+
+test("looksLikeInputRequest: v5 — completed explicit markers and comma selection pinned (surviving mutants)", () => {
+	// (?<!已经) branch: 已经请/已经麻烦 are reports, not live requests.
+	assert.equal(looksLikeInputRequest("已经请财务把对账单发到群里"), false, "已经请");
+	assert.equal(looksLikeInputRequest("已经麻烦同事把对账单发到群里"), false, "已经麻烦");
+	// lastComma must be the LAST comma: a completion word between two commas
+	// belongs to an earlier sub-clause.
+	assert.equal(looksLikeInputRequest("已同步，刚才那条作废，最新的验证码发到群里就行"), true, "last comma, not first");
+	// 刚好 is a false friend of 刚 (P3).
+	assert.equal(looksLikeInputRequest("刚好把验证码发到群里就行"), true, "刚好 ≠ 刚");
+	assert.equal(looksLikeInputRequest("刚刚把验证码发到群里"), false, "刚刚 is a completion word");
+});
+
+test("looksLikeInputRequest: v6 — 刚好 is a completion adverb unless an ask tail rescues it (review 94dab251 B1)", () => {
+	// v5's 刚(?!才|好) turned 刚好 reports into asks — e2e proved a bare token was
+	// then injected into a worker that never asked.
+	assert.equal(looksLikeInputRequest("刚好把结果发到群里"), false, "刚好 = just happened to post");
+	assert.equal(looksLikeInputRequest("刚好像把验证码发到群里"), false);
+	assert.equal(looksLikeInputRequest("刚好把刚收到的验证码发到群里"), false);
+	// An explicit ask tail (即可/就行/吧/一下/就可) rescues the genuine ask.
+	assert.equal(looksLikeInputRequest("刚好把验证码发到群里就行"), true);
+	assert.equal(looksLikeInputRequest("刚好把验证码发到群里即可"), true);
+	// 刚刚 stays a completion word; 刚才/刚 keep their own behaviour.
+	assert.equal(looksLikeInputRequest("刚刚把验证码发到群里"), false);
+	assert.equal(looksLikeInputRequest("刚才把结果发到群里"), false);
+	assert.equal(looksLikeInputRequest("刚把结果发到群里"), false);
+});
+
+test("looksLikeInputRequest: v6 — topic-comment subject in the previous sub-clause (review 94dab251 B2)", () => {
+	// v5's comma window cut the 你 that carries the 把-clause subject in a
+	// topic-comment structure — the bare code fell back to the foreground.
+	for (const ask of [
+		"我这边卡住了，你方便的话，把验证码发到群里",
+		"我这边还在等，你看到短信后，把验证码发到群里",
+		"我们这边重发了，你那边确认下，把新码发到群里",
+		"我这边卡住了，你如果看到了，就把验证码发到群里",
+		"我这边卡住了，您方便的话，把验证码发到群里",
+	]) {
+		assert.equal(looksLikeInputRequest(ask), true, ask);
+	}
+	// …but a sub-clause that names the worker as the actor stays a report.
+	assert.equal(looksLikeInputRequest("我先跑完，你看我这边把结果发到群里"), false, "我这边 inside the 你 sub-clause");
+	assert.equal(looksLikeInputRequest("你先别急，我把结果发到群里。"), false, "我 after the 你 sub-clause");
+	assert.equal(looksLikeInputRequest("我把结果发到群里，你看一下"), false, "你 after the destination");
+});
+
+test("looksLikeInputRequest: v7 — a 你-initial sub-clause must be a topic/condition, not an aside (review 4354b7ac)", () => {
+	// v6 counted ANY 你-initial sub-clause as a subject switch, so independent
+	// comments (「你看一下」「你放心」「你那边也确认了」) turned self-commitments
+	// into asks — e2e proved 6/6 of these routed a bare token into a worker that
+	// never asked.
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，你看一下，再把结果发到群里。"), false, "你看一下 is an aside");
+	assert.equal(looksLikeInputRequest("我按你的要求处理完了，你放心，把结果发到群里。"), false, "你放心 is an aside");
+	assert.equal(looksLikeInputRequest("我按你说的做完了，你那边也确认了，最后把结果发到群里。"), false, "assertion, not a topic");
+	// The genuine topic-comment shapes stay asks (v6 B2 contract).
+	for (const ask of [
+		"我这边卡住了，你方便的话，把验证码发到群里",
+		"我这边还在等，你看到短信后，把验证码发到群里",
+		"我们这边重发了，你那边确认下，把新码发到群里",
+		"我这边卡住了，你如果看到了，就把验证码发到群里",
+		"我这边卡住了，您方便的话，把验证码发到群里",
+	]) {
+		assert.equal(looksLikeInputRequest(ask), true, ask);
+	}
+	// 您 in the direct (comma-free) window pins the M20 survivor.
+	assert.equal(looksLikeInputRequest("我先跑完对账然后您那边把验证码发到群里"), true, "您 without a comma");
+});
+
+test("looksLikeInputRequest: v8 — worker subject after/inside the topic sub-clause keeps it a report (review bb543488 #1)", () => {
+	// v7 dropped selfInside/selfAfter, and these self-commitments were misread
+	// as asks — e2e proved a bare token was routed into a worker that never asked.
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，你方便的话，我再把结果发到群里"), false, "我 after the topic sub-clause");
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，你看完后，我把结果发到群里"), false, "我 after the aside");
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，你看到后我核对一下，把结果发到群里"), false, "我 inside the topic sub-clause");
+});
+
+test("looksLikeInputRequest: v8 — no topic-keyword whitelist; 你也 is not an aside (review bb543488 #2/#3)", () => {
+	// A conditional/topic whitelist (v7) was too narrow: these genuine asks have
+	// no topic keyword, and the answer must still reach the asking worker.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你发一份就行，把验证码发到群里"), true);
+	assert.equal(looksLikeInputRequest("我这边还在等，你那边有消息了，把新码发到群里"), true);
+	// 你也 must not be an unconditional aside: it is a legal conditional here.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你也方便的话，把验证码发到群里"), true, "你也方便的话");
+});
+
+test("looksLikeInputRequest: v9 — 把-object is the worker's own output → no subject switch (review 247d3f13 variant C)", () => {
+	// v8 dropped the topic whitelist, so the aside list alone gated the switch and
+	// these self-commitments became asks (e2e: bare token routed into a worker
+	// that never asked). All six have 结果 as the 把-object.
+	for (const report of [
+		"我先把数据拉下来，你不用管，把结果发到群里",
+		"我先把数据拉下来，你别管，把结果发到群里",
+		"我先把数据拉下来，你不用急，把结果发到群里",
+		"我按你说的做完了，你也确认过了，把结果发到群里",
+		"我先把数据拉下来，你也确认下，再把结果发到群里",
+		"我按你说的做完了，你处理完了，把结果发到群里。",
+	]) {
+		assert.equal(looksLikeInputRequest(report), false, report);
+	}
+	// Variant C is scoped to the topic-comment switch ONLY: a direct-window
+	// switch with the same object is still a genuine ask (A/B would kill these).
+	assert.equal(looksLikeInputRequest("我先跑完对账然后你那边把结果发到群里"), true, "direct-window switch keeps the ask");
+	assert.equal(looksLikeInputRequest("登录成功了，把结果发到群里。"), true, "no subject switch at all");
+	// Input objects are unaffected by the output veto.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你发一份就行，把验证码发到群里"), true);
+	assert.equal(looksLikeInputRequest("我这边还在等，你那边有消息了，把新码发到群里"), true);
+	assert.equal(looksLikeInputRequest("我这边卡住了，你也方便的话，把验证码发到群里"), true);
+});
+
+test("looksLikeInputRequest: v9 — every aside-list entry is pinned (review 247d3f13 B2)", () => {
+	// Seven of the nine aside entries had no killing test.
+	// 这里只钉插入语表覆盖的形状（「你处理完了」+ 输入宾语属三代同款既存
+	// 假阳性，按评审建议单列后续，不在本轮钉死）。
+	for (const aside of ["你看一下", "你看下", "你看看", "你放心", "你别急", "你稍等", "你稍候", "你那边也确认过了", "你说的对", "你说的没错", "你说了算"]) {
+		assert.equal(looksLikeInputRequest(`我先把数据拉下来，${aside}，把验证码发到群里`), false, aside);
+	}
+	// Bare 你说 is NOT an aside: as a topic it still switches the subject.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你说的那种方式，把验证码发到群里"), true, "你说 as a topic");
+});
+
+test("looksLikeInputRequest: v9 — self-actor checks stay load-bearing for INPUT objects (review 247d3f13 V4/V5)", () => {
+	// With an input object the output veto does not apply, so selfInside/selfAfter
+	// are the only guards keeping these self-commitments from being read as asks.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你方便的话，我再把验证码发到群里"), false, "我 after the topic sub-clause");
+	assert.equal(looksLikeInputRequest("我这边卡住了，你看到后我核对一下，把验证码发到群里"), false, "我 inside the topic sub-clause");
+});
+
+test("looksLikeInputRequest: v10 — ambiguous objects (数据/文档) veto only without blocked context (review 4859094c regression)", () => {
+	// v9's object veto treated 数据/文档 as worker output; when the worker
+	// reports being BLOCKED they are inputs only the user holds — genuine asks
+	// that v8 recognized and v9 lost.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你方便的话，把数据发到群里"), true, "blocked → 数据 is an input");
+	assert.equal(looksLikeInputRequest("我这边卡住了，你方便的话，把文档发到群里"), true, "blocked → 文档 is an input");
+	assert.equal(looksLikeInputRequest("我这边还在等，你那边有消息了，把文档发到群里"), true, "waiting → 文档 is an input");
+	// Without blocked/waiting evidence the ambiguous-object veto stands.
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，你不用管，把数据发到群里"), false, "no blocked context → 数据 stays output");
+	assert.equal(looksLikeInputRequest("我按你说的做完了，你也确认过了，把数据发到群里"), false, "no blocked context → 数据 stays output");
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，你不用急，把文档发到群里"), false, "no blocked context → 文档 stays output");
+	// Unambiguous deliverables stay vetoed even when blocked wording appears.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你不用管，把报表发到群里"), false, "报表 is never an input");
+});
+
+test("group input: a past, negated or incidental wait cannot authorize a handoff", () => {
+	for (const report of [
+		"我刚才卡住了，现在恢复了，你不用管，把数据发到群里",
+		"我这边卡住了，你不用管，把数据发到群里",
+		"我这边超时后重试成功，你别管，把文档发到群里",
+		"我这边没卡住，你不用急，把文档发到群里",
+		"我这边没卡住，你方便的话，把数据发到群里",
+		"我这边卡住了，现在恢复了，你方便的话，把文档发到群里",
+		"我这边卡住了，你方便的话，你不用管，把数据发到群里",
+		"我这边在等，你也确认过了，把文档发到群里",
+	]) assert.equal(looksLikeInputRequest(report), false, report);
+	assert.equal(looksLikeInputRequest("我这边还没收到，您方便的话，将数据发到群里"), true);
+	// Filler between the condition and 把 must not turn the ask into a report.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你方便的话，帮忙把数据发到群里"), true, "帮忙 filler");
+	assert.equal(looksLikeInputRequest("我这边卡住了，你方便的话，我就把数据发到群里"), false, "我再把 is still the worker");
+});
+
+test("looksLikeInputRequest: v10 — object window starts at 把 (boundary, review 4859094c mutation M-object)", () => {
+	// Output words BEFORE 把 describe earlier narration, not the 把-object;
+	// they must not veto the ask.
+	assert.equal(looksLikeInputRequest("结果出来了，把验证码发到群里"), true, "结果 before 把 is outside the object window");
+	assert.equal(looksLikeInputRequest("报告已收到，把验证码发到群里"), true, "报告 before 把 is outside the object window");
+	// And they must not leak INTO the veto either: a wide window (e.g. the whole
+	// tail) would read the earlier 结果/报告 and wrongly veto the ask.
+	assert.equal(looksLikeInputRequest("结果还没出来，你方便的话，先把验证码发到群里"), true, "earlier 结果 must not veto via a wide window");
+	assert.equal(looksLikeInputRequest("报告写完前，你先把验证码发到群里"), true, "earlier 报告 must not veto via a wide window");
+	// A wide object window would also read output words AFTER the destination
+	// (「…发到群里，报表我稍后自己整理」) and wrongly veto the ask.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你方便的话，把数据发到群里，报表我稍后自己整理"), true, "trailing self-report must not widen the window");
+	// A truncated window (first 3 chars) would miss 对账结果's 结果 and pass a
+	// self-commitment as an ask.
+	assert.equal(looksLikeInputRequest("我先把报表导出，你不用管，把对账结果发到群里"), false, "object window must cover the full object");
+});
