@@ -786,6 +786,23 @@ test("looksLikeInputRequest: v10 — ambiguous objects (数据/文档) veto only
 	assert.equal(looksLikeInputRequest("我这边卡住了，你不用管，把报表发到群里"), false, "报表 is never an input");
 });
 
+test("group input: a past, negated or incidental wait cannot authorize a handoff", () => {
+	for (const report of [
+		"我刚才卡住了，现在恢复了，你不用管，把数据发到群里",
+		"我这边卡住了，你不用管，把数据发到群里",
+		"我这边超时后重试成功，你别管，把文档发到群里",
+		"我这边没卡住，你不用急，把文档发到群里",
+		"我这边没卡住，你方便的话，把数据发到群里",
+		"我这边卡住了，现在恢复了，你方便的话，把文档发到群里",
+		"我这边卡住了，你方便的话，你不用管，把数据发到群里",
+		"我这边在等，你也确认过了，把文档发到群里",
+	]) assert.equal(looksLikeInputRequest(report), false, report);
+	assert.equal(looksLikeInputRequest("我这边还没收到，您方便的话，将数据发到群里"), true);
+	// Filler between the condition and 把 must not turn the ask into a report.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你方便的话，帮忙把数据发到群里"), true, "帮忙 filler");
+	assert.equal(looksLikeInputRequest("我这边卡住了，你方便的话，我就把数据发到群里"), false, "我再把 is still the worker");
+});
+
 test("looksLikeInputRequest: v10 — object window starts at 把 (boundary, review 4859094c mutation M-object)", () => {
 	// Output words BEFORE 把 describe earlier narration, not the 把-object;
 	// they must not veto the ask.

@@ -1316,6 +1316,19 @@ test("group 把-clause phrasing: asks capture bare tokens, self-commitment repor
 	const cases = [
 		["我这边卡住了，你方便的话，把验证码发到群里。", true],
 		["我这边卡住了，你方便的话，把数据发到群里。", true],
+		["我这边卡住了，你方便的话，帮忙把数据发到群里。", true],
+		["我这边卡住了，你方便的话，把文档发到群里", true],
+		["我这边还在等，你那边有消息了，把文档发到群里", true],
+		["把验证码回复到群里，我立即完成登录", true],
+		["我这边还没收到，您方便的话，将数据发到群里", true],
+		["我刚才卡住了，现在恢复了，你不用管，把数据发到群里", false],
+		["我这边卡住了，你不用管，把数据发到群里", false],
+		["我这边超时后重试成功，你别管，把文档发到群里", false],
+		["我这边没卡住，你不用急，把文档发到群里", false],
+		["我这边没卡住，你方便的话，把数据发到群里", false],
+		["我这边卡住了，现在恢复了，你方便的话，把文档发到群里", false],
+		["我这边卡住了，你方便的话，你不用管，把数据发到群里", false],
+		["我这边在等，你也确认过了，把文档发到群里", false],
 		["请以最新一条短信为准，把验证码回复到群里，我立即完成登录。", true],
 		["我先把数据拉下来，你不用管，把结果发到群里。", false],
 		["我按你说的做完了，你也确认过了，把结果发到群里。", false],
@@ -1332,6 +1345,7 @@ test("group 把-clause phrasing: asks capture bare tokens, self-commitment repor
 		const injected = await service.inject("dt:group:g1", "875055", "ma1");
 		assert.equal(injected, want, result);
 		await flush();
-		assert.equal(h.sends.length, want ? 1 : 0, `${result} → sends`);
+		assert.deepEqual(h.sessions, want ? ["worker:wgrp"] : [], `${result} → opened sessions`);
+		assert.deepEqual(h.sends, want ? [{ session: { cid: "worker:wgrp" }, message: "875055" }] : [], `${result} → sends`);
 	}
 });

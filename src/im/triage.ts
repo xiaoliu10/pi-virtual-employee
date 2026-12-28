@@ -249,14 +249,22 @@ const GROUP_ASK_SELF_ACTOR_RE = /(我|我们|本人|这边)/g;
 /** The worker's own deliverables. When a 把-object is one of these, the clause
  *  reports the worker's own output rather than asking the user for input. */
 const GROUP_WORKER_OUTPUT_RE = /(结果|报表|报告|日报|周报|对账单|清单|分析|总结|明细|汇总|通知|结论|成果|产出)/;
-/** Objects that cut both ways: 数据/文档 can be the worker's own pull-result
- *  OR an input only the user holds (review 4859094c: 「卡住了，你方便的话，
- *  把数据发到群里」 is a genuine ask). Vetoed only when the worker does not
- *  report being blocked or still waiting. */
-const GROUP_WORKER_OUTPUT_AMBIG_RE = /(数据|文档)/;
-/** The worker reporting it is blocked/waiting: with such evidence in the head,
- *  an ambiguous object is an input request, not a self-report. */
-const GROUP_ASK_BLOCKED_RE = /(卡住|卡在|卡了|卡死|在等|等不到|没收到|收不到|一直没|迟迟|超时|阻塞)/;
+// Data and documents may belong to either party. An inferred subject change
+// needs an active wait followed immediately by a condition addressed to the
+// user. A past timeout, a recovery or a reassurance cannot supply that pair.
+const GROUP_WORKER_OUTPUT_AMBIG_RE = /数据|文档/;
+const GROUP_CURRENT_WAIT_RE = /^(?:我(?:们)?(?:这边)?|这边|本人)(?:现在|目前)?(?:还|一直|仍然|仍)?(?:卡住了?|卡在[^，,]{1,8}|在等(?:待)?|没收到|收不到|等不到)(?:了)?$/;
+const GROUP_USER_CONDITION_RE = /^[你您](?:那边)?(?:也)?(?:方便(?:的话|时)?|有空(?:的话|时)?|有消息了|收到后|拿到后)$/;
+
+function asksForSharedInput(head: string): boolean {
+	const parts = head.split(/[，,]/).map((part) => part.trim());
+	// Only the LAST TWO sub-clauses before 把 decide: a current first-person
+	// wait followed by a condition addressed to the user. Filler between them
+	// and 把 (帮忙/那就) is allowed — the self-actor check still vetoes
+	// 「你方便的话，我再把…」.
+	return GROUP_USER_CONDITION_RE.test(parts.at(-2) ?? "")
+		&& GROUP_CURRENT_WAIT_RE.test(parts.at(-3) ?? "");
+}
 /** Asides that look like a topic but are independent comments about something
  *  else — they never switch the subject of the 把 clause. */
 const GROUP_ASIDE_RE = /(看一下|看下|看看|放心|别急|稍等|稍候|你那边也|你放心|说的对|说的没错|说了算)/;
@@ -314,7 +322,7 @@ function looksLikeGroupAsk(tail: string): boolean {
 			// (「我先跑完对账然后你那边把结果发到群里」) is a genuine ask and stays.
 			const objectText = clauseBefore.slice(markerIndex + 1);
 			const objectIsWorkerOutput = GROUP_WORKER_OUTPUT_RE.test(objectText)
-				|| (GROUP_WORKER_OUTPUT_AMBIG_RE.test(objectText) && !GROUP_ASK_BLOCKED_RE.test(head));
+				|| (GROUP_WORKER_OUTPUT_AMBIG_RE.test(objectText) && !asksForSharedInput(head));
 			if (!GROUP_ASK_EXPLICIT_RE.test(head)) {
 				// Never .test() a /g module regex (lastIndex leaks across calls):
 				// derive the last self reference from matchAll instead.
@@ -344,7 +352,7 @@ function looksLikeGroupAsk(tail: string): boolean {
 						// asides, not the 把-clause subject — they must never switch it.
 						// (review bb543488) a CONDITION/TOPIC whitelist was too narrow:
 						// 「你发一份就行」「你那边有消息了」「你也方便的话」 are genuine
-						// asks with no topic keyword, so only the ASIDE list gates here.
+						// asks even without a generic topic keyword.
 						if (GROUP_ASIDE_RE.test(part)) continue;
 						// (review bb543488 #1) the worker's own subject may still govern
 						// the 把 clause: a self word inside this sub-clause
