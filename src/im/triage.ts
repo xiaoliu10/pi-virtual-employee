@@ -248,7 +248,15 @@ const GROUP_ASK_NEGATION_TAIL_RE = /(?:不用|不要|无需|不必|不需要|别
 const GROUP_ASK_SELF_ACTOR_RE = /(我|我们|本人|这边)/g;
 /** The worker's own deliverables. When a 把-object is one of these, the clause
  *  reports the worker's own output rather than asking the user for input. */
-const GROUP_WORKER_OUTPUT_RE = /(结果|报表|报告|数据|日报|周报|对账单|清单|分析|总结|明细|汇总|文档|通知|结论|成果|产出)/;
+const GROUP_WORKER_OUTPUT_RE = /(结果|报表|报告|日报|周报|对账单|清单|分析|总结|明细|汇总|通知|结论|成果|产出)/;
+/** Objects that cut both ways: 数据/文档 can be the worker's own pull-result
+ *  OR an input only the user holds (review 4859094c: 「卡住了，你方便的话，
+ *  把数据发到群里」 is a genuine ask). Vetoed only when the worker does not
+ *  report being blocked or still waiting. */
+const GROUP_WORKER_OUTPUT_AMBIG_RE = /(数据|文档)/;
+/** The worker reporting it is blocked/waiting: with such evidence in the head,
+ *  an ambiguous object is an input request, not a self-report. */
+const GROUP_ASK_BLOCKED_RE = /(卡住|卡在|卡了|卡死|在等|等不到|没收到|收不到|一直没|迟迟|超时|阻塞)/;
 /** Asides that look like a topic but are independent comments about something
  *  else — they never switch the subject of the 把 clause. */
 const GROUP_ASIDE_RE = /(看一下|看下|看看|放心|别急|稍等|稍候|你那边也|你放心|说的对|说的没错|说了算)/;
@@ -305,7 +313,8 @@ function looksLikeGroupAsk(tail: string): boolean {
 			// token. Scoped to the topic-comment switch ONLY: a direct-window switch
 			// (「我先跑完对账然后你那边把结果发到群里」) is a genuine ask and stays.
 			const objectText = clauseBefore.slice(markerIndex + 1);
-			const objectIsWorkerOutput = GROUP_WORKER_OUTPUT_RE.test(objectText);
+			const objectIsWorkerOutput = GROUP_WORKER_OUTPUT_RE.test(objectText)
+				|| (GROUP_WORKER_OUTPUT_AMBIG_RE.test(objectText) && !GROUP_ASK_BLOCKED_RE.test(head));
 			if (!GROUP_ASK_EXPLICIT_RE.test(head)) {
 				// Never .test() a /g module regex (lastIndex leaks across calls):
 				// derive the last self reference from matchAll instead.

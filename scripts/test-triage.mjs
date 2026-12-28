@@ -770,3 +770,35 @@ test("looksLikeInputRequest: v9 — self-actor checks stay load-bearing for INPU
 	assert.equal(looksLikeInputRequest("我这边卡住了，你方便的话，我再把验证码发到群里"), false, "我 after the topic sub-clause");
 	assert.equal(looksLikeInputRequest("我这边卡住了，你看到后我核对一下，把验证码发到群里"), false, "我 inside the topic sub-clause");
 });
+
+test("looksLikeInputRequest: v10 — ambiguous objects (数据/文档) veto only without blocked context (review 4859094c regression)", () => {
+	// v9's object veto treated 数据/文档 as worker output; when the worker
+	// reports being BLOCKED they are inputs only the user holds — genuine asks
+	// that v8 recognized and v9 lost.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你方便的话，把数据发到群里"), true, "blocked → 数据 is an input");
+	assert.equal(looksLikeInputRequest("我这边卡住了，你方便的话，把文档发到群里"), true, "blocked → 文档 is an input");
+	assert.equal(looksLikeInputRequest("我这边还在等，你那边有消息了，把文档发到群里"), true, "waiting → 文档 is an input");
+	// Without blocked/waiting evidence the ambiguous-object veto stands.
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，你不用管，把数据发到群里"), false, "no blocked context → 数据 stays output");
+	assert.equal(looksLikeInputRequest("我按你说的做完了，你也确认过了，把数据发到群里"), false, "no blocked context → 数据 stays output");
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，你不用急，把文档发到群里"), false, "no blocked context → 文档 stays output");
+	// Unambiguous deliverables stay vetoed even when blocked wording appears.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你不用管，把报表发到群里"), false, "报表 is never an input");
+});
+
+test("looksLikeInputRequest: v10 — object window starts at 把 (boundary, review 4859094c mutation M-object)", () => {
+	// Output words BEFORE 把 describe earlier narration, not the 把-object;
+	// they must not veto the ask.
+	assert.equal(looksLikeInputRequest("结果出来了，把验证码发到群里"), true, "结果 before 把 is outside the object window");
+	assert.equal(looksLikeInputRequest("报告已收到，把验证码发到群里"), true, "报告 before 把 is outside the object window");
+	// And they must not leak INTO the veto either: a wide window (e.g. the whole
+	// tail) would read the earlier 结果/报告 and wrongly veto the ask.
+	assert.equal(looksLikeInputRequest("结果还没出来，你方便的话，先把验证码发到群里"), true, "earlier 结果 must not veto via a wide window");
+	assert.equal(looksLikeInputRequest("报告写完前，你先把验证码发到群里"), true, "earlier 报告 must not veto via a wide window");
+	// A wide object window would also read output words AFTER the destination
+	// (「…发到群里，报表我稍后自己整理」) and wrongly veto the ask.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你方便的话，把数据发到群里，报表我稍后自己整理"), true, "trailing self-report must not widen the window");
+	// A truncated window (first 3 chars) would miss 对账结果's 结果 and pass a
+	// self-commitment as an ask.
+	assert.equal(looksLikeInputRequest("我先把报表导出，你不用管，把对账结果发到群里"), false, "object window must cover the full object");
+});
