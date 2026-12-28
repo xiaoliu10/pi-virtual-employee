@@ -712,8 +712,19 @@ test("looksLikeInputRequest: v7 — a 你-initial sub-clause must be a topic/con
 	assert.equal(looksLikeInputRequest("我先跑完对账然后您那边把验证码发到群里"), true, "您 without a comma");
 });
 
-test("looksLikeInputRequest: v7 — topic form is required even for a 你-initial sub-clause (pins the topic guard)", () => {
-	// Without a conditional/topic marker the sub-clause is an assertion about
-	// something else, not the subject of the 把 clause.
-	assert.equal(looksLikeInputRequest("我按你说的做完了，你处理完了，把结果发到群里。"), false, "assertion without a topic marker");
+test("looksLikeInputRequest: v8 — worker subject after/inside the topic sub-clause keeps it a report (review bb543488 #1)", () => {
+	// v7 dropped selfInside/selfAfter, and these self-commitments were misread
+	// as asks — e2e proved a bare token was routed into a worker that never asked.
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，你方便的话，我再把结果发到群里"), false, "我 after the topic sub-clause");
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，你看完后，我把结果发到群里"), false, "我 after the aside");
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，你看到后我核对一下，把结果发到群里"), false, "我 inside the topic sub-clause");
+});
+
+test("looksLikeInputRequest: v8 — no topic-keyword whitelist; 你也 is not an aside (review bb543488 #2/#3)", () => {
+	// A conditional/topic whitelist (v7) was too narrow: these genuine asks have
+	// no topic keyword, and the answer must still reach the asking worker.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你发一份就行，把验证码发到群里"), true);
+	assert.equal(looksLikeInputRequest("我这边还在等，你那边有消息了，把新码发到群里"), true);
+	// 你也 must not be an unconditional aside: it is a legal conditional here.
+	assert.equal(looksLikeInputRequest("我这边卡住了，你也方便的话，把验证码发到群里"), true, "你也方便的话");
 });
