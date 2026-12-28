@@ -17,7 +17,7 @@ import { allowsSelfScheduling, originLabel, resolveOrigin, type WorkOrigin } fro
  */
 import type { WorkItemRow, WorkItemStore } from "../db/work-item-store.js";
 import type { TurnRecord } from "../context/records.js";
-import { buildWorkWindowPrefix, DEFAULT_NEXT_CHECK_MS, DEFAULT_WINDOW_BUDGET, MIN_NEXT_CHECK_MS, nextRoutineStreak, parseWindowReply, REMIND_DEFAULT_MS, REMIND_MAX_MS, REMIND_MIN_MS } from "./work.js";
+import { buildWorkWindowPrefix, DEFAULT_NEXT_CHECK_MS, DEFAULT_WINDOW_BUDGET, MIN_NEXT_CHECK_MIN, MIN_NEXT_CHECK_MS, nextRoutineStreak, parseWindowReply, REMIND_DEFAULT_MS, REMIND_MAX_MS, REMIND_MIN_MS } from "./work.js";
 import { hasMiningSecrets } from "./mining.js";
 
 interface WorkSession {
@@ -485,7 +485,7 @@ export class WorkService<Session extends WorkSession> {
 					// Wall-clock cap reached (2026-12-06 field ruling): defer on the task's
 					// OWN rhythm instead of stranding a watching task behind a 30-minute
 					// ⏸️ reminder loop. §8.2's real lesson survives one layer down — this
-					// arms a RHYTHM follow-up (floor 15min, cap one day), never the
+					// arms a RHYTHM follow-up (floor MIN_NEXT_CHECK_MS, cap one day), never the
 					// immediate revival that fed 2026-11-06, and the finally-block
 					// runaway/origin gates still demote pathological closes to a human
 					// stop. A window that sees the cap coming can still hand over
@@ -675,7 +675,7 @@ export class WorkService<Session extends WorkSession> {
 						// different recoveries (field 2026-11-30, the 10分钟-as-1-hour push):
 						//  - past      the slot already went by → the check is still owed;
 						//              run ONCE immediately instead of an hour from now;
-						//  - tooNear   usable intent below the 15-min floor → schedule at
+						//  - tooNear   usable intent below the MIN_NEXT_CHECK_MS floor → schedule at
 						//              the floor and say so (never silently, never +1h);
 						//  - unparseable no time at all → default defer (+1h), unchanged.
 						// Escalation meter: three consecutive unusable declarations still
@@ -686,7 +686,7 @@ export class WorkService<Session extends WorkSession> {
 						const raw = (decision.nextCheckRaw ?? "").slice(0, 60);
 						const priorBasis = decision.nextCheckReason ? `；原依据：${decision.nextCheckReason}` : "";
 						if (fallbackStreak >= 3 && fail !== "tooNear") {
-							// tooNear never escalates: the clamped 15-min schedule is a
+							// tooNear never escalates: the clamped floor schedule is a
 							// WORKING cadence honestly reported each push — pausing a
 							// functioning task for wanting 10 minutes would be worse than
 							// the slow-down it complains about. past/unparseable still
@@ -713,7 +713,7 @@ export class WorkService<Session extends WorkSession> {
 							// floor. This is a WORKING schedule — feed the cadence meter
 							// like a valid declaration and treat the meter as healthy.
 							nextCheckAt = this.clock.now() + MIN_NEXT_CHECK_MS;
-							nextReason = `原声明间隔「${raw || "空"}」低于最短跟进间隔，已按最短间隔（15 分钟）安排${priorBasis}`;
+							nextReason = `原声明间隔「${raw || "空"}」低于最短跟进间隔，已按最短间隔（${MIN_NEXT_CHECK_MIN} 分钟）安排${priorBasis}`;
 							store.setCadence(item.id, MIN_NEXT_CHECK_MS);
 							if ((active.prevFallback ?? 0) > 0) store.setFallbackStreak(item.id, 0);
 							nextStreak = nextRoutineStreak(active.dueAt ?? undefined, active.prevStreak ?? 0, nextCheckAt);
