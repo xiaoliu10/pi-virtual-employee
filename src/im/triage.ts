@@ -189,13 +189,49 @@ export function isBareContextToken(text: string): boolean {
  * (worker deliveries are push-only since 0.2.208, they never enter the chat
  * history), so the model answered 「这串数字我这边没有对应的上下文」. */
 const INPUT_REQUEST_RE = /(发给我|发我一下|(?<!提示|要求|让)请输入|请填写|请提供|需要你(提供|回复|发送|发我|确认|补充|上传)|回复我|回我一下|把.{0,24}发给我|收到.{0,12}(后|再)(我)?(立刻|马上|就|再)?(继续|执行|完成|用它))/;
+
+/**
+ * GROUP-chat asks (field 2026-12-28, Nova group): the SAME interactive pause
+ * worded for a group — 「把验证码回复到群里，我立即完成登录」「验证码请发到
+ * 群里」「在群里回复验证码即可」. Every branch of INPUT_REQUEST_RE above is
+ * single-chat shaped (发给我/请提供/需要你…), so a group ask missed the
+ * ask-then-settled handoff entirely and the user's bare code fell to the
+ * foreground, which holds none of the worker's execution context (worker
+ * deliveries are push-only since 0.2.208): 「上下文里没有正在等待输入的任务」.
+ *
+ * Kept NARROW on purpose (same discipline as INPUT_REQUEST_RE — the 2026-11-08
+ * bare-token incident is re-opened by loose matching):
+ * · the destination must be the GROUP ITSELF, written with an explicit ask verb
+ *   (发/回复/贴/粘) plus 到/在/进 + 群里/群内/群中. Outbound-to-third-party
+ *   (「转发给财务组」) and bare 「群发」 (mass send) therefore never match;
+ * · a request/commitment signal must also be present (请/麻烦/把/将/需要你/一下/
+ *   即可/就行/吧/我立即…) — a plain report that merely mentions the group is
+ *   not an ask;
+ * · completion / negation / relay wording immediately before the destination
+ *   vetoes it (「报告已发到群里」「不用把码发到群里」「转发到群里了」).
+ * Uncertain shapes still fail open toward the foreground (pre-fix behaviour).
+ */
+const GROUP_DEST_ASK_RE = /(?:发|回复|贴|粘)(?:到|在|进)群(?:里|内|中)?|群(?:里|内|中)(?:回复|发|贴|粘)/;
+const GROUP_ASK_SIGNAL_RE = /(请|麻烦|劳驾|把|将|需要你|一下|即可|就行|吧|我(?:立刻|立即|马上))/;
+const GROUP_ASK_VETO_RE = /(已经|已|刚才|之前|成功|自动|不用|不要|无需|不必|不需要|别|甭|转发|转给|抄送|同步|分享)/;
+
+function looksLikeGroupAsk(tail: string): boolean {
+	const m = GROUP_DEST_ASK_RE.exec(tail);
+	if (!m) return false;
+	// Only the wording immediately before the destination decides report-vs-ask;
+	// scanning the whole tail would let an unrelated earlier 「已」 veto a real ask.
+	const before = tail.slice(Math.max(0, m.index - 8), m.index) + m[0];
+	if (GROUP_ASK_VETO_RE.test(before)) return false;
+	return GROUP_ASK_SIGNAL_RE.test(tail);
+}
+
 export function looksLikeInputRequest(text: string): boolean {
 	const t = (text ?? "").trim();
 	if (!t) return false;
 	// Tail window only (review 20886054 P1-1/P2-1): bounds cost on any length
 	// and matches the semantics — the ask is the last thing that was said.
 	const tail = t.length > 160 ? t.slice(-160) : t;
-	return INPUT_REQUEST_RE.test(tail);
+	return INPUT_REQUEST_RE.test(tail) || looksLikeGroupAsk(tail);
 }
 
 /** Option markers a choice list uses. Accepts the shapes the worker actually

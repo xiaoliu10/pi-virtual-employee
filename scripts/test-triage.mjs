@@ -418,3 +418,36 @@ test("looksLikeChoiceRequest: digit / lowercase / full-width option shapes and f
 	// Inline (single-line) lists are intentionally unsupported (line-anchored grammar).
 	assert.equal(looksLikeChoiceRequest("A. 报告 B. 日志 C. 明细 选哪个？"), false, "single-line inline list is not detected by design");
 });
+
+test("looksLikeInputRequest: GROUP-chat asks match (field 2026-12-28 Nova group)", () => {
+	// The screenshot's exact wording: the worker's settled output asked the user
+	// to post the code IN THE GROUP; every INPUT_REQUEST_RE branch is single-chat
+	// shaped (发给我/请提供/需要你…), so this missed the ask-then-settled handoff
+	// and the bare code fell to a foreground with no worker context.
+	const field = "✅ 验证码已重新发送：\n• 旧等待进程已终止（PID 2036，已确认退出）\n• 新一轮登录已发起：账号回填校验通过，「获取验证码」点击成功，页面进入 53 秒倒计时\n• 脚本继续等待验证码（15 分钟窗口）\n\n请以最新一条短信为准（旧码作废），把验证码回复到群里，我立即完成登录。";
+	assert.equal(looksLikeInputRequest(field), true, "截图原话（把验证码回复到群里）必须命中");
+	assert.equal(looksLikeInputRequest("请把验证码发到群里"), true);
+	assert.equal(looksLikeInputRequest("验证码请回复到群里"), true);
+	assert.equal(looksLikeInputRequest("把验证码发到群里就行"), true);
+	assert.equal(looksLikeInputRequest("在群里回复验证码即可"), true);
+	assert.equal(looksLikeInputRequest("麻烦在群里发一下验证码"), true);
+	assert.equal(looksLikeInputRequest("把口令贴到群内，我马上用它继续"), true);
+});
+
+test("looksLikeInputRequest: group-shaped REPORTS and outbound wording never match (false-positive guards)", () => {
+	// Completion / relay / negation wording before the destination vetoes the ask.
+	assert.equal(looksLikeInputRequest("报告已发到群里，请查收。"), false, "past-tense completion");
+	assert.equal(looksLikeInputRequest("结果已经同步到群里了。"), false, "已经…到群里");
+	assert.equal(looksLikeInputRequest("报表转发到群里了。"), false, "relay verb (转发) is not an input ask");
+	assert.equal(looksLikeInputRequest("不用把验证码发到群里，我改用免密登录。"), false, "negated ask");
+	assert.equal(looksLikeInputRequest("别把码发到群里，直接私聊我。"), false, "别…发到群里");
+	// Outbound-to-third-party and mass-send must never be read as an input ask.
+	assert.equal(looksLikeInputRequest("报表已生成，请把文件转发给财务组即可。"), false, "outbound 转发给…组 (existing guard)");
+	assert.equal(looksLikeInputRequest("请群发通知给全员。"), false, "群发 = mass send, not a group ask");
+	// A bare mention of the group without a request signal is not an ask.
+	assert.equal(looksLikeInputRequest("本轮巡检覆盖 3 个群，异常 0 条。"), false, "report mentioning 群");
+	// Single-chat asks and the tail-anchor contract stay unchanged.
+	assert.equal(looksLikeInputRequest("请把验证码发给我"), true, "single-chat ask unchanged");
+	const pad = "报表明细：" + "甲乙丙丁戊己庚辛壬癸".repeat(250) + "。";
+	assert.equal(looksLikeInputRequest("中途在群里回复验证码即可。" + pad + "全部完成，报表已生成。"), false, "stale mid-report group ask");
+});
