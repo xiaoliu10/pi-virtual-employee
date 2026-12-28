@@ -689,3 +689,31 @@ test("looksLikeInputRequest: v6 — topic-comment subject in the previous sub-cl
 	assert.equal(looksLikeInputRequest("你先别急，我把结果发到群里。"), false, "我 after the 你 sub-clause");
 	assert.equal(looksLikeInputRequest("我把结果发到群里，你看一下"), false, "你 after the destination");
 });
+
+test("looksLikeInputRequest: v7 — a 你-initial sub-clause must be a topic/condition, not an aside (review 4354b7ac)", () => {
+	// v6 counted ANY 你-initial sub-clause as a subject switch, so independent
+	// comments (「你看一下」「你放心」「你那边也确认了」) turned self-commitments
+	// into asks — e2e proved 6/6 of these routed a bare token into a worker that
+	// never asked.
+	assert.equal(looksLikeInputRequest("我先把数据拉下来，你看一下，再把结果发到群里。"), false, "你看一下 is an aside");
+	assert.equal(looksLikeInputRequest("我按你的要求处理完了，你放心，把结果发到群里。"), false, "你放心 is an aside");
+	assert.equal(looksLikeInputRequest("我按你说的做完了，你那边也确认了，最后把结果发到群里。"), false, "assertion, not a topic");
+	// The genuine topic-comment shapes stay asks (v6 B2 contract).
+	for (const ask of [
+		"我这边卡住了，你方便的话，把验证码发到群里",
+		"我这边还在等，你看到短信后，把验证码发到群里",
+		"我们这边重发了，你那边确认下，把新码发到群里",
+		"我这边卡住了，你如果看到了，就把验证码发到群里",
+		"我这边卡住了，您方便的话，把验证码发到群里",
+	]) {
+		assert.equal(looksLikeInputRequest(ask), true, ask);
+	}
+	// 您 in the direct (comma-free) window pins the M20 survivor.
+	assert.equal(looksLikeInputRequest("我先跑完对账然后您那边把验证码发到群里"), true, "您 without a comma");
+});
+
+test("looksLikeInputRequest: v7 — topic form is required even for a 你-initial sub-clause (pins the topic guard)", () => {
+	// Without a conditional/topic marker the sub-clause is an assertion about
+	// something else, not the subject of the 把 clause.
+	assert.equal(looksLikeInputRequest("我按你说的做完了，你处理完了，把结果发到群里。"), false, "assertion without a topic marker");
+});

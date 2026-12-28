@@ -246,6 +246,12 @@ const GROUP_ASK_NEGATION_RE = /(?:不用|不要|无需|不必|不需要|别|甭)
  *  authorises the clause (「不用发到群里，私聊即可」). */
 const GROUP_ASK_NEGATION_TAIL_RE = /(?:不用|不要|无需|不必|不需要|别|甭)$/;
 const GROUP_ASK_SELF_ACTOR_RE = /(我|我们|本人|这边)/g;
+/** Conditional/topic shapes that make a 你-initial sub-clause the subject of
+ *  the following 把 clause (「你方便的话，把验证码发到群里」). */
+const GROUP_TOPIC_FORM_RE = /的话|如果|要是|若|当|方便|看到|收到|有空|有时间|后|下|时|时候|情况下|呢/;
+/** Asides that look like a topic but are independent comments about something
+ *  else — they never switch the subject of the 把 clause. */
+const GROUP_ASIDE_RE = /(看一下|看下|看看|放心|别急|稍等|稍候|你那边也|你也|你放心|你说)/;
 const GROUP_ASK_RELAY_RE = /转$/;
 /** Completion words that make the sub-clause a REPORT when they precede the
  *  destination with no live request marker after them. */
@@ -317,11 +323,18 @@ function looksLikeGroupAsk(tail: string): boolean {
 					for (let i = 0; i < parts.length; i++) {
 						const part = parts[i] ?? "";
 						if (!/^[你您](?!的)/.test(part)) continue;
-						let selfInside = false;
-						for (const _ of part.matchAll(GROUP_ASK_SELF_ACTOR_RE)) { selfInside = true; break; }
-						let selfAfter = false;
-						for (const _ of parts.slice(i + 1).join("，").matchAll(GROUP_ASK_SELF_ACTOR_RE)) { selfAfter = true; break; }
-						if (!selfInside && !selfAfter) { switchToUser = true; break; }
+						// A topic-comment opener is a CONDITION/TOPIC, not an independent
+						// comment (review 4354b7ac: 「你看一下」「你放心」「你那边也确认了」
+						// are asides, and letting them switch the subject turned
+						// self-commitments into asks again).
+						if (!GROUP_TOPIC_FORM_RE.test(part)) continue;
+						if (GROUP_ASIDE_RE.test(part)) continue;
+						// The topic form + aside filter already excludes 「你看我这边…」
+						// (no conditional marker) and 「你先别急…我…」(aside), so the
+						// v6 selfInside/selfAfter checks were shadowed and are dropped
+						// rather than kept as untested branches.
+						switchToUser = true;
+						break;
 					}
 				}
 				if (lastSelf >= 0 && !switchToUser) continue;
