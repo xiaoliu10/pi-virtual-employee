@@ -4,6 +4,20 @@
 
 开源前的内部迭代细节不在此逐一罗列（完整历史见 git log）；以下从开源基线版本开始记录。
 
+## 0.2.251
+
+### English
+
+- Autonomous tasks can now choose a follow-up as soon as **5 minutes** from now (previously 15). The default fallback for an unparseable next-check time stays at 1 hour; the consecutive-failure and runaway safeguards are unchanged. The tool descriptions, prompts and docs use the same minimum. (#264)
+- New design document for human-confirmed reusable playbooks — how acceptance is attributed to a delivered result, how parameter contracts and independent re-verification work, and how a confirmed version is selected and retired. (#265)
+- **Confirmed playbooks, phase 1** — a deliberately narrow pilot for the read-only reconciliation-summary task family, **off by default** (`general.playbook.enabled`). When enabled, a delivered result carries a result ID. In the delivering conversation the creator or an administrator can run `/验收 <result-id>` to accept it, `/验收 <result-id> 固化` to stage a controlled template and publish it only after independent re-verification on a different sample, or `/撤回 <result-id> <reason>` to retract it. A matching future IM worker task (an explicit date with a year and one of the pilot regions A/B) can reuse the pinned stable version before a model turn. Live runs require a real `reconciliation-<date>-<region>.json` input artifact in the profile inbound directory. Missing inputs, ambiguity, contract mismatch or a failed check fall back to ordinary execution. Synthetic samples are confined to verification mode. Automatic candidate generation and the scheduled/autonomous entry points are **not** part of this phase. (#266)
+
+### 中文
+
+- 自主任务可选择的最短跟进间隔从 15 分钟缩短至 **5 分钟**。下次跟进时间无法解析时仍按默认 1 小时顺延，连续失败与防失控保护不变。工具描述、提示词和文档统一使用同一最短间隔。（#264）
+- 新增人工验收驱动的可复用流程设计文档，说明如何将验收归因到已交付结果、参数契约与独立复验如何工作，以及确认版本的选择与停用机制。（#265）
+- **流程固化第一阶段**——首期仅试点只读的对账摘要任务族，**默认关闭**（`general.playbook.enabled`）。启用后，已交付结果携带结果编号。创建人或管理员可在交付会话中用 `/验收 <结果编号>` 验收，`/验收 <结果编号> 固化` 暂存受控模板、经换参独立样本复验通过后才发布，`/撤回 <结果编号> <原因>` 撤回。后续同类 IM worker 任务在模型调用前可复用已锁定的稳定版本，需明确带年份的日期和试点区域 A/B 之一。现场执行必须有 profile 入站目录中的真实 `reconciliation-<日期>-<区域>.json` 输入文件，缺文件、意图有歧义、契约不匹配或验证失败均回落到原执行路径。合成样本仅用于复验模式。自动生成候选与定时/自主任务入口**不在本阶段范围内**。（#266）
+
 ## 0.2.250
 
 ### English
