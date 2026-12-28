@@ -4,6 +4,20 @@
 
 开源前的内部迭代细节不在此逐一罗列（完整历史见 git log）；以下从开源基线版本开始记录。
 
+## 0.2.250
+
+### English
+
+- A bare code posted in a group chat now reaches the worker that actually asked for it. When a finished worker's own last delivery asks the user to post an input into the group (for example 「把验证码发到群里」), that answer is handed to the asking worker's session instead of surfacing at the front desk, where the front model used to see a naked code and ask what it meant. Recognition is deliberately conservative because a false positive is the worst outcome: routing a code into a worker that never asked is worse than letting the front desk handle it.
+- The detector now separates self-commitments from requests by the wording around the destination. Asides (「你看一下」「你放心」「你那边也确认了」), the worker's own subject (「我再把结果发到群里」) and clauses whose 把-object is the worker's own deliverable (结果/报表/报告/对账单/明细/汇总/结论…) are treated as reports and never capture a code. Data and documents, which may belong to either side, are only treated as user input when the worker's last two sub-clauses before 把 form a current first-person wait plus a condition addressed to the user (「我这边卡住了，你方便的话，把数据发到群里」).
+- Missed recognition still falls back to the front desk, so an unrecognised ask behaves exactly as before. Known gaps remain: requests without any self reference in the head (「你不用管，把数据发到群里」), English phrasing, choice questions and semicolon-separated clauses are not recognised. (#267)
+
+### 中文
+
+- 群聊里裸发的验证码现在会回到真正提问的 worker。当已结束的 worker 最后一条交付本身就是让用户把输入发到群里（如「把验证码发到群里」）时，这个回答会被送进该 worker 的会话，而不是落到前台——过去前台模型只看到一个孤零零的验证码，反过来问用户这是什么意思。识别刻意保守，因为假阳性是最坏结果：把验证码送进从未提问的 worker，比让它落前台更糟。
+- 识别器现在按目的地周围的措辞区分自述承诺与索求。插入语（「你看一下」「你放心」「你那边也确认了」）、worker 自己的主语（「我再把结果发到群里」），以及把字句宾语是 worker 自产（结果/报表/报告/对账单/明细/汇总/结论…）的句子，都按汇报处理，绝不接收验证码。数据与文档可能属于任一方，只有当把字句前最后两个子句构成「第一人称当前等待 + 面向用户的条件」（「我这边卡住了，你方便的话，把数据发到群里」）时，才视为用户输入。
+- 漏判仍回落到前台，未识别的索求行为与此前完全一致。已知缺口：头部没有任何自述词的索求（「你不用管，把数据发到群里」）、英文措辞、选择题、含分号分隔的句子均不识别。（#267）
+
 ## 0.2.249
 
 ### English
