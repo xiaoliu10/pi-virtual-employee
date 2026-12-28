@@ -429,25 +429,61 @@ test("looksLikeInputRequest: GROUP-chat asks match (field 2026-12-28 Nova group)
 	assert.equal(looksLikeInputRequest("请把验证码发到群里"), true);
 	assert.equal(looksLikeInputRequest("验证码请回复到群里"), true);
 	assert.equal(looksLikeInputRequest("把验证码发到群里就行"), true);
-	assert.equal(looksLikeInputRequest("在群里回复验证码即可"), true);
+	assert.equal(looksLikeInputRequest("在群里回复验证码即可"), true, "after-destination marker (即可)");
 	assert.equal(looksLikeInputRequest("麻烦在群里发一下验证码"), true);
 	assert.equal(looksLikeInputRequest("把口令贴到群内，我马上用它继续"), true);
+	// Colloquial shapes the v1 regex missed (review P2): no preposition, determiners, 回.
+	assert.equal(looksLikeInputRequest("验证码发群里就行"), true, "no preposition");
+	assert.equal(looksLikeInputRequest("请把验证码发到我们群里"), true, "determiner 我们群");
+	assert.equal(looksLikeInputRequest("在群里回一下验证码"), true, "回 as the ask verb");
+	// Review P1-2: 已/别/分享/同步 near the destination must NOT kill a real ask.
+	assert.equal(looksLikeInputRequest("验证码已发，请回复到群里"), true, "已 not adjacent to the dest verb");
+	assert.equal(looksLikeInputRequest("别急，请把验证码发到群里"), true, "别急 is not a negation of the ask");
+	assert.equal(looksLikeInputRequest("已同步，请把验证码发到群里"), true);
+	assert.equal(looksLikeInputRequest("分享完，请把码发到群里"), true);
+	assert.equal(looksLikeInputRequest("我请你把验证码发到群里"), true, "explicit 请 outranks the self-actor veto");
 });
 
-test("looksLikeInputRequest: group-shaped REPORTS and outbound wording never match (false-positive guards)", () => {
-	// Completion / relay / negation wording before the destination vetoes the ask.
-	assert.equal(looksLikeInputRequest("报告已发到群里，请查收。"), false, "past-tense completion");
-	assert.equal(looksLikeInputRequest("结果已经同步到群里了。"), false, "已经…到群里");
-	assert.equal(looksLikeInputRequest("报表转发到群里了。"), false, "relay verb (转发) is not an input ask");
+test("looksLikeInputRequest: group REPORTS never match (review 25432f8a E-class false positives)", () => {
+	// v1 matched these and routed bare tokens into workers that never asked —
+	// the 2026-11-08/11-10 incident class. Each must stay false.
+	assert.equal(looksLikeInputRequest("我把结果发到群里了，请查收。"), false, "E1 self-actor + 了 + 请查收");
+	assert.equal(looksLikeInputRequest("我马上把结果发到群里。"), false, "E2 self-commitment");
+	assert.equal(looksLikeInputRequest("报表发到群里了，请查收。"), false, "E3 trailing 了/请查收");
+	assert.equal(looksLikeInputRequest("我在群里发了通知，请查收。"), false, "E4 trailing 了");
+	assert.equal(looksLikeInputRequest("群里发了个通知，请查收。"), false, "E8 no ask marker + 了");
+	assert.equal(looksLikeInputRequest("把验证码发到群里了，已完成。"), false, "completion after the destination");
+	assert.equal(looksLikeInputRequest("报告已🔒🔒🔒🔒发到群里，请查收。"), false, "emoji must not push 请查收 out of the veto");
+	// Destination must be the GROUP ITSELF (review P0-2).
+	assert.equal(looksLikeInputRequest("请把文件发到群文件里"), false, "群文件 is not the group");
+	assert.equal(looksLikeInputRequest("请把结果贴到群公告"), false, "群公告 is not the group");
+	assert.equal(looksLikeInputRequest("请回复群友"), false, "群友 is not the group");
+	// Relay / completion-before / negation.
+	assert.equal(looksLikeInputRequest("报表转发到群里了。"), false, "relay verb 转发");
+	// Relay isolated: 请 is an explicit marker and nothing else vetoes it, so only
+	// the relay guard keeps this completion report out (mutation M8).
+	assert.equal(looksLikeInputRequest("请查收，报表转发到群里。"), false, "relay guard is the only veto here");
+	assert.equal(looksLikeInputRequest("请查收，日报已发到群里。"), false, "已 adjacent to the dest verb");
 	assert.equal(looksLikeInputRequest("不用把验证码发到群里，我改用免密登录。"), false, "negated ask");
-	assert.equal(looksLikeInputRequest("别把码发到群里，直接私聊我。"), false, "别…发到群里");
-	// Outbound-to-third-party and mass-send must never be read as an input ask.
+	assert.equal(looksLikeInputRequest("别把码发到群里，直接私聊我。"), false, "别把… negation");
+	// Outbound / mass-send / bare mention.
 	assert.equal(looksLikeInputRequest("报表已生成，请把文件转发给财务组即可。"), false, "outbound 转发给…组 (existing guard)");
-	assert.equal(looksLikeInputRequest("请群发通知给全员。"), false, "群发 = mass send, not a group ask");
-	// A bare mention of the group without a request signal is not an ask.
+	assert.equal(looksLikeInputRequest("请群发通知给全员。"), false, "群发 = mass send");
 	assert.equal(looksLikeInputRequest("本轮巡检覆盖 3 个群，异常 0 条。"), false, "report mentioning 群");
+	assert.equal(looksLikeInputRequest("报表发到群里。"), false, "destination but NO request marker (signal gate)");
 	// Single-chat asks and the tail-anchor contract stay unchanged.
 	assert.equal(looksLikeInputRequest("请把验证码发给我"), true, "single-chat ask unchanged");
 	const pad = "报表明细：" + "甲乙丙丁戊己庚辛壬癸".repeat(250) + "。";
 	assert.equal(looksLikeInputRequest("中途在群里回复验证码即可。" + pad + "全部完成，报表已生成。"), false, "stale mid-report group ask");
+});
+
+test("looksLikeInputRequest: EVERY group destination is examined (review P1-1 report-then-ask)", () => {
+	// v1 vetoed the FIRST destination and returned false for the whole text,
+	// so the headline incident shape (report to the group, THEN ask) still missed.
+	assert.equal(looksLikeInputRequest("报告已发到群里。另外请把验证码回复到群里，我立即完成登录。"), true, "vetoed report must not hide a later ask");
+	assert.equal(looksLikeInputRequest("报表转发到群里了。请把验证码贴到群里。"), true);
+	assert.equal(looksLikeInputRequest("日报已发到群里，周报已发到群里，请把验证码发到群里。"), true);
+	assert.equal(looksLikeInputRequest("请把验证码发到群里，日报已发到群里。"), true, "ask first (control)");
+	// …but a report whose ONLY group mention is completed stays false.
+	assert.equal(looksLikeInputRequest("日报已发到群里，周报已发到群里。"), false);
 });
